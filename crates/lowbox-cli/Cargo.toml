@@ -1,0 +1,21 @@
+[package]
+name = "lowbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lowbox"
+path = "src/main.rs"
+
+[dependencies]
+lowbox-proto.workspace = true
+lowbox-client.workspace = true
+lowboxd = { path = "../lowboxd" }
+base64.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-sys.workspace = true

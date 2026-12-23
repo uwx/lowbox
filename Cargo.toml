@@ -1,0 +1,89 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lowbox-proto",
+    "crates/lowbox-client",
+    "crates/lowboxd",
+    "crates/lowbox-hook",
+    "crates/lowbox-priv",
+    "crates/lowbox-setup",
+    "crates/lowbox-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["lowbox contributors"]
+
+[workspace.dependencies]
+lowbox-proto = { path = "crates/lowbox-proto" }
+lowbox-client = { path = "crates/lowbox-client" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+tokio = { version = "1.54", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "process",
+    "signal",
+    "fs",
+    "io-std",
+] }
+tokio-util = { version = "0.7", features = ["codec"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_System_Com",
+] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+globset = "0.4"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+detours-sys = "0.1"
+rand = "0.8"
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+opt-level = 2
+
+[profile.dev]
+panic = "unwind"

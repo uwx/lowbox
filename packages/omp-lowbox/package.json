@@ -1,0 +1,196 @@
+{
+  "name": "omp-lowbox",
+  "version": "0.1.0",
+  "type": "module",
+  "files": [
+    "src"
+  ],
+  "omp": {
+    "extensions": [
+      "./src/extension.ts"
+    ],
+    "settings": {
+      "autoStart": {
+        "type": "boolean",
+        "default": false,
+        "description": "Create the configured sandbox at session start"
+      },
+      "host": {
+        "type": "enum",
+        "default": "local",
+        "description": "lowbox host kind",
+        "values": [
+          "local",
+          "mxc-session",
+          "windows-sandbox",
+          "windows-container"
+        ]
+      },
+      "isolation": {
+        "type": "enum",
+        "default": "default",
+        "description": "Container isolation",
+        "values": [
+          "default",
+          "process",
+          "hyperv"
+        ]
+      },
+      "image": {
+        "type": "string",
+        "default": "",
+        "description": "Container image override"
+      },
+      "tier": {
+        "type": "enum",
+        "default": "appcontainer",
+        "description": "lowbox tier",
+        "values": [
+          "appcontainer",
+          "lpac",
+          "restricted"
+        ]
+      },
+      "workspaceAccess": {
+        "type": "enum",
+        "default": "read-write",
+        "description": "Workspace policy",
+        "values": [
+          "read-only",
+          "read-write"
+        ]
+      },
+      "tools": {
+        "type": "string",
+        "default": "git",
+        "description": "Comma-separated tool presets: git, es, godot, node, python, cargo"
+      },
+      "readRoots": {
+        "type": "string",
+        "default": "",
+        "description": "Newline/semicolon-separated extra read roots"
+      },
+      "writeRoots": {
+        "type": "string",
+        "default": "",
+        "description": "Newline/semicolon-separated extra write roots"
+      },
+      "denyRoots": {
+        "type": "string",
+        "default": "",
+        "description": "Newline/semicolon-separated deny globs"
+      },
+      "networkMode": {
+        "type": "enum",
+        "default": "none",
+        "description": "Network policy",
+        "values": [
+          "none",
+          "filtered",
+          "full"
+        ]
+      },
+      "networkAllow": {
+        "type": "string",
+        "default": "",
+        "description": "Comma/space-separated host:port entries"
+      },
+      "desktop": {
+        "type": "enum",
+        "default": "private",
+        "description": "lowbox UI desktop",
+        "values": [
+          "inherit",
+          "private",
+          "none"
+        ]
+      },
+      "ownSession": {
+        "type": "boolean",
+        "default": false,
+        "description": "Isolated session for GUI tools"
+      },
+      "shell": {
+        "type": "enum",
+        "default": "auto",
+        "description": "Shell used by sandboxed bash",
+        "values": [
+          "auto",
+          "cmd",
+          "powershell",
+          "bash"
+        ]
+      },
+      "shellPath": {
+        "type": "string",
+        "default": "",
+        "description": "Explicit shell executable"
+      },
+      "approvalMode": {
+        "type": "enum",
+        "default": "prompt",
+        "description": "lowbox approval handling",
+        "values": [
+          "prompt",
+          "deny",
+          "external"
+        ]
+      },
+      "approvalTimeoutMs": {
+        "type": "number",
+        "default": 120000,
+        "description": "Profile approval deadline (ms)",
+        "min": 1000,
+        "max": 3600000
+      },
+      "keepHome": {
+        "type": "boolean",
+        "default": false,
+        "description": "Keep the sandbox home on destroy"
+      },
+      "lowboxPipe": {
+        "type": "string",
+        "default": "",
+        "description": "Explicit broker pipe; otherwise LOWBOX_PIPE or default"
+      },
+      "autoSpawn": {
+        "type": "boolean",
+        "default": true,
+        "description": "Start lowboxd (never elevated) when nothing listens on the pipe"
+      },
+      "lowboxdPath": {
+        "type": "string",
+        "default": "",
+        "description": "lowboxd.exe to start; default %LOCALAPPDATA%\\lowbox\\bin\\lowboxd.exe"
+      },
+      "allowHostTools": {
+        "type": "string",
+        "default": "",
+        "description": "Comma-separated non-lowbox tool names allowed while sandboxed; they run on the host, outside the sandbox"
+      }
+    }
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "dependencies": {
+    "@lowbox/client": "0.1.0"
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@oh-my-pi/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "^18.15.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test"
+  }
+}

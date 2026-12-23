@@ -1,0 +1,14 @@
+{
+  "name": "lowbox-workspace",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "typecheck": "tsc -p packages/lowbox-client/tsconfig.json --noEmit && tsc -p packages/omp-lowbox/tsconfig.json --noEmit",
+    "test": "bun test packages/lowbox-client packages/omp-lowbox"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.10",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.9.3"
+  }
+}
