@@ -37,6 +37,9 @@ file opens, registry opens and child process creation.
 - When Windows denies an open, the hook asks the broker. The broker checks the
   rules, asks you if needed, opens the object itself and hands over the handle.
 - "Allow always" adds a permission, and the process retries.
+- An AppContainer may only create named pipes under `LOCAL\`. A refused pipe
+  name is created there, and the same process opens it there. Without this,
+  Node programs hang when they capture a child's output.
 - Child processes get the hook too, unless a rule says to skip them or they
   block non-Microsoft DLLs or generated code.
 

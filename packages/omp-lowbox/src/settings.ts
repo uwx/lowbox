@@ -46,6 +46,8 @@ export interface Settings {
   lowboxPipe: string;
   autoSpawn: boolean;
   lowboxdPath: string;
+  pythonPath: string;
+  pythonPackages: string;
   allowHostTools: string[];
 }
 
@@ -72,6 +74,8 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   lowboxPipe: "",
   autoSpawn: true,
   lowboxdPath: "",
+  pythonPath: "",
+  pythonPackages: "",
   allowHostTools: [],
 };
 
@@ -92,7 +96,7 @@ export function parseSettings(raw: Record<string, unknown>): Settings {
   };
   const pick = <T extends string>(key: keyof Settings, values: readonly T[]): T =>
     values.includes(raw[key] as T) ? (raw[key] as T) : (d[key] as T);
-  const text = (key: "image" | "shellPath" | "lowboxPipe" | "lowboxdPath") => {
+  const text = (key: "image" | "shellPath" | "lowboxPipe" | "lowboxdPath" | "pythonPath" | "pythonPackages") => {
     const value = raw[key];
     return typeof value === "string" ? value.trim() : d[key];
   };
@@ -129,6 +133,8 @@ export function parseSettings(raw: Record<string, unknown>): Settings {
     lowboxPipe: text("lowboxPipe"),
     autoSpawn: bool("autoSpawn"),
     lowboxdPath: text("lowboxdPath"),
+    pythonPath: text("pythonPath"),
+    pythonPackages: text("pythonPackages"),
     allowHostTools: list("allowHostTools", names),
   };
 }

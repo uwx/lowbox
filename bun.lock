@@ -20,12 +20,15 @@
         "@lowbox/client": "0.1.0",
       },
       "devDependencies": {
+        "@oh-my-pi/pi-ai": "^18.15.0",
         "@oh-my-pi/pi-coding-agent": "^18.15.0",
       },
       "peerDependencies": {
+        "@oh-my-pi/pi-ai": "*",
         "@oh-my-pi/pi-coding-agent": "*",
       },
       "optionalPeers": [
+        "@oh-my-pi/pi-ai",
         "@oh-my-pi/pi-coding-agent",
       ],
     },

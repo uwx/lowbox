@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use lowbox_proto::hook::{self, Header, Reply, RequestMeta};
 
 mod capture;
+mod pipes;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, GetFinalPathNameByHandleW, ReadFile, WriteFile,
@@ -129,6 +130,15 @@ thread_local! {
     static FRAME: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Runs `f` with this thread's frame buffer. Files and keys are still opened
+/// while a thread is being torn down, after the buffer is gone.
+fn with_frame<R>(f: impl Fn(&RefCell<Vec<u8>>) -> R) -> R {
+    match FRAME.try_with(&f) {
+        Ok(result) => result,
+        Err(_) => f(&RefCell::new(Vec::new())),
+    }
+}
+
 struct HookGuard;
 
 impl Drop for HookGuard {
@@ -220,6 +230,7 @@ unsafe fn init() {
         return;
     }
     PIPE.store(h, Ordering::SeqCst);
+    pipes::install();
     if startup.capture_frames {
         capture::install();
     }
@@ -654,7 +665,7 @@ unsafe fn registry_deny_precheck(
         options,
         flags: hook::FLAG_REGISTRY,
     };
-    let reply = FRAME.with(|frame_cell| {
+    let reply = with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
         let need = hook::HEADER_LEN + 28 + path.len() * 2;
         if frame.len() < need {
@@ -701,7 +712,7 @@ unsafe fn escalate_registry(
         options,
         flags: hook::FLAG_REGISTRY,
     };
-    let reply = FRAME.with(|frame_cell| {
+    let reply = with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
         let need = hook::HEADER_LEN + 28 + path.len() * 2;
         if frame.len() < need {
@@ -869,7 +880,7 @@ unsafe fn escalate(
         options: create_options,
         flags: if probe { hook::FLAG_PROBE } else { 0 },
     };
-    let reply = FRAME.with(|frame_cell| {
+    let reply = with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
         let need = hook::HEADER_LEN + 28 + path.len() * 2;
         if frame.len() < need {
@@ -1030,7 +1041,7 @@ unsafe fn deny_precheck(
         options: create_options,
         flags: 0,
     };
-    let reply = FRAME.with(|frame_cell| {
+    let reply = with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
         let need = hook::HEADER_LEN + 28 + path.len() * 2;
         if frame.len() < need {
@@ -1203,7 +1214,7 @@ unsafe fn send_event(message: &str) {
     }
     let units: Vec<u16> = message.encode_utf16().collect();
     let rid = NEXT_REQUEST.fetch_add(1, Ordering::SeqCst);
-    FRAME.with(|frame_cell| {
+    with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
         let need = hook::HEADER_LEN + 2 + units.len() * 2;
         if frame.len() < need {
@@ -1241,7 +1252,7 @@ unsafe fn query_child_policy(
     let rid = NEXT_REQUEST.fetch_add(1, Ordering::SeqCst);
     let image = &image[..image.len().min(4096)];
     let cmdline = &cmdline[..cmdline.len().min(8192)];
-    FRAME.with(|frame_cell| {
+    with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
         let need = hook::HEADER_LEN + 4 + 2 + image.len() * 2 + 2 + cmdline.len() * 2;
         if frame.len() < need {

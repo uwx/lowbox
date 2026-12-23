@@ -39,6 +39,9 @@ export function fakeClient() {
       const exit = { exec_id: "ex", code: 2, reason: "exited", cpu_ms: 0, peak_mem_mb: 0 };
       return { execId: "ex", exit, stdout: Buffer.from("out"), stderr: Buffer.alloc(0), output: Buffer.from("out") };
     },
+    spawnExec: async () => {
+      throw new Error("no sandbox process in this test");
+    },
     grantList: async () => ({ session: [], always: [] }),
     approvalList: async () => ({ requests: [] }),
     approvalRespond: async (params) => record("approvalRespond", params),
@@ -95,7 +98,7 @@ interface FakeTool {
     signal: AbortSignal | undefined,
     onUpdate: undefined,
     ctx: ExtensionContext,
-  ): Promise<{ content: Array<{ text: string }>; details: Record<string, unknown> }>;
+  ): Promise<{ content: Array<{ type?: string; text: string; data?: string }>; details: Record<string, unknown> }>;
 }
 
 interface FakeCommand {
@@ -129,6 +132,7 @@ export function harness(
   createLowboxExtension({
     connect: async () => fake.client,
     spawnBroker: async () => {},
+    complete: async () => "",
     loadSettings: () => settings,
     env: { SystemRoot: "C:\\Windows", PATH: "" },
     ...deps(fake.client),

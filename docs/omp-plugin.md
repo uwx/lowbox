@@ -36,6 +36,48 @@ settings and confirm before it is created. Your deny rules are kept.
 - Other tools, Python cells and subagents are blocked. `allowHostTools`
   re-enables the tools you name, and they run outside the sandbox.
 
+## Python in the sandbox
+
+`sandbox_eval` runs Python cells inside the sandbox. Variables persist until the
+sandbox closes, a cell times out, or the agent asks for a reset. The tool appears
+when the sandbox has a Python, from `pythonPath` or the `python` preset.
+
+The Python must be readable by sandboxed processes. One under `Program Files` or
+your user folder works. One in a folder such as `C:\Python39` does not.
+
+Cells have these helpers:
+
+- `completion(prompt, model, system, schema)` and `judge(value, question)` ask
+  a model. `omp` makes the request, so your credentials stay outside the
+  sandbox. A cell can make 20 requests.
+- `display(value)` returns an image to the agent.
+- `launch_browser()` returns a Playwright browser.
+
+`omp`'s own `eval` helpers, such as `tool`, `agent` and `browser`, are not
+available. Cells are Python only.
+
+### Browser
+
+Install Playwright for the same Python version into a folder of its own:
+
+```powershell
+python -m pip install --target $env:LOCALAPPDATA\lowbox\python playwright
+omp plugin config set omp-lowbox pythonPackages "$env:LOCALAPPDATA\lowbox\python"
+```
+
+The browser works on the `local` host. In an MXC session, which `ownSession`
+uses, Edge hangs. A headless browser opens no window, so `local` does not put
+anything on your desktop.
+
+`launch_browser()` starts headless Edge inside the sandbox, so the profile's file
+and network rules apply to it. Edge runs without its own sandbox, which cannot
+nest inside lowbox. A hostile page could reach whatever the lowbox sandbox can,
+including a writable project folder. With `networkMode` `none`, the browser can
+open only local files.
+
+Edge asks for many files under your user folder as it starts. Choose "Deny for
+session" for requests you do not want to allow.
+
 ## Starting the broker
 
 With `autoSpawn` on, the plugin starts `lowboxd` when none is running. The broker
@@ -65,6 +107,8 @@ Set a value with `omp plugin config set omp-lowbox <key> <value>`, or in
 | `lowboxPipe` | empty | broker pipe override |
 | `autoSpawn` | `true` | start `lowboxd` when nothing listens on the pipe |
 | `lowboxdPath` | `%LOCALAPPDATA%\lowbox\bin\lowboxd.exe` | broker to start |
+| `pythonPath` | empty | `python.exe` for `sandbox_eval` |
+| `pythonPackages` | empty | package folder for `sandbox_eval` |
 | `allowHostTools` | empty | comma-separated host tools allowed while sandboxed |
 
 `readRoots`, `writeRoots` and `denyRoots` add to the profile. Tool presets are

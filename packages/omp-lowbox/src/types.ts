@@ -10,6 +10,7 @@ export type LowboxClientLike = Pick<
   | "sandboxDestroy"
   | "sandboxList"
   | "runExec"
+  | "spawnExec"
   | "grantList"
   | "approvalList"
   | "approvalRespond"

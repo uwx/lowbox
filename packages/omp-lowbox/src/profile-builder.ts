@@ -38,6 +38,8 @@ export interface BuiltProfile {
   profile: LowboxProfile;
   shell: ShellSpec;
   summary: string;
+  /** Interpreter behind `sandbox_eval`; without one the tool is not offered. */
+  python?: string;
 }
 
 /** Arguments of `lowbox_design_sandbox`; every field overlays the settings default. */
@@ -175,7 +177,11 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
   if (shell.kind === "bash" && local) {
     read.push(`${installRoot(shell.executable).replaceAll("\\", "/")}/**`);
   }
+  const python = settings.pythonPath || presets.resolved.find((preset) => preset.name === "python")?.executable;
+  if (settings.pythonPath) read.push(`${win.dirname(settings.pythonPath).replaceAll("\\", "/")}/**`);
+  if (settings.pythonPackages) read.push(`${settings.pythonPackages.replaceAll("\\", "/")}/**`);
   const executables = presets.resolved.map((preset) => preset.executable);
+  if (python && local) executables.push(python);
   if (local) executables.push(shell.executable);
   // `private` is the built-in default, so it must not override a session host's own desktop.
   const desktop = spec.desktop ?? (isOwnSessionHost(host) && settings.desktop === "private" ? undefined : settings.desktop);
@@ -195,7 +201,14 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
       // Ordinary programs touch hundreds of registry keys; prompting for each is unusable.
       registry: { read: spec.registryRead, write: spec.registryWrite, deny: spec.registryDeny, onDenied: "deny" },
       env: local
-        ? { inherit: ["SystemRoot", "PATHEXT", "ComSpec"], set: { PATH: sandboxPath(ctx.env, executables) } }
+        ? {
+            // Program Files: tools such as Playwright locate installed browsers through them.
+            inherit: ["SystemRoot", "PATHEXT", "ComSpec", "ProgramFiles", "ProgramFiles(x86)"],
+            set: {
+              PATH: sandboxPath(ctx.env, executables),
+              ...(settings.pythonPackages ? { PYTHONPATH: settings.pythonPackages } : {}),
+            },
+          }
         : undefined,
       network: {
         mode: spec.networkMode ?? settings.networkMode,
@@ -219,7 +232,7 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
   if (settings.allowHostTools.length) {
     lines.push(`Host tools allowed OUTSIDE the sandbox: ${settings.allowHostTools.join(", ")}`);
   }
-  return { profile, shell, summary: lines.join("\n") };
+  return { profile, shell, summary: lines.join("\n"), ...(python ? { python } : {}) };
 }
 
 export function sandboxName(value: string | undefined): string {

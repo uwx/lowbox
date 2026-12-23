@@ -19,6 +19,8 @@ import {
 } from "@lowbox/client";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createApprovalController } from "./approval-ui.ts";
+import { complete, type CompletionRequest, parseCompletionRequest } from "./completion.ts";
+import { Kernel } from "./kernel.ts";
 import {
   buildProfileFromDesignInput,
   buildProfileFromSettings,
@@ -40,6 +42,7 @@ export interface LowboxDeps {
   spawnBroker(settings: Settings, env: NodeJS.ProcessEnv): Promise<void>;
   loadSettings(cwd: string): Settings;
   env: NodeJS.ProcessEnv;
+  complete(request: CompletionRequest, ctx: ExtensionContext, signal: AbortSignal): Promise<unknown>;
 }
 
 interface ActiveSandbox {
@@ -50,6 +53,8 @@ interface ActiveSandbox {
   built: BuiltProfile;
   /** Settings the sandbox was created (and confirmed) with. */
   settings: Settings;
+  /** The Python process behind `sandbox_eval`, started by the first cell. */
+  kernel?: Promise<Kernel>;
 }
 
 const GUARDED_TOOLS: Record<string, true> = {
@@ -69,10 +74,15 @@ const GUARDED_TOOLS: Record<string, true> = {
   lowbox_design_sandbox: true,
   sandbox_screenshot: true,
   sandbox_computer: true,
+  sandbox_eval: true,
 };
 
 /** Registered inactive; offered only while the sandbox has a desktop of its own to look at. */
 const DESKTOP_TOOLS = ["sandbox_screenshot", "sandbox_computer"];
+const EVAL_TOOL = "sandbox_eval";
+const DEFAULT_CELL_TIMEOUT_S = 30;
+/** Model requests one cell may make, so a loop cannot run up a bill. */
+const MAX_CALLS_PER_CELL = 20;
 /** Time for a program to react to input before the follow-up screenshot. */
 const SETTLE_MS = 500;
 
@@ -183,6 +193,9 @@ function contextPrompt(sandbox: ActiveSandbox): string {
     ...(hasDesktop(sandbox)
       ? ["Use sandbox_screenshot to see them and sandbox_computer to control them; the user cannot see that screen."]
       : []),
+    ...(sandbox.built.python
+      ? ["Use sandbox_eval to run Python inside the sandbox; variables persist between calls."]
+      : []),
   ].join("\n");
 }
 
@@ -191,6 +204,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
     const deps: LowboxDeps = {
       connect: (options) => LowboxClient.connect(options),
       spawnBroker,
+      complete,
       loadSettings: (cwd) => loadSettings({ cwd, agentDir: pi.pi.getAgentDir() }),
       env: process.env,
       ...overrides,
@@ -235,9 +249,14 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
       return client;
     }
 
-    async function offerDesktopTools(offer: boolean): Promise<void> {
-      const others = pi.getActiveTools().filter((name) => !DESKTOP_TOOLS.includes(name));
-      await pi.setActiveTools(offer ? [...others, ...DESKTOP_TOOLS] : others);
+    /** Offers the tools that only make sense for the active sandbox. */
+    async function offerSandboxTools(sandbox: ActiveSandbox | undefined): Promise<void> {
+      const optional = [...DESKTOP_TOOLS, EVAL_TOOL];
+      const offered = [
+        ...(sandbox && hasDesktop(sandbox) ? DESKTOP_TOOLS : []),
+        ...(sandbox?.built.python ? [EVAL_TOOL] : []),
+      ];
+      await pi.setActiveTools([...pi.getActiveTools().filter((name) => !optional.includes(name)), ...offered]);
     }
 
     function setStatus(ctx: ExtensionContext): void {
@@ -276,7 +295,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
       startupError = undefined;
       disabled = false;
       setStatus(ctx);
-      await offerDesktopTools(hasDesktop(next));
+      await offerSandboxTools(next);
       if (old) await destroy(old, ctx);
       approval.syncPending().catch((error) => ctx.ui.notify(`lowbox: ${String(error)}`, "warning"));
       return next;
@@ -491,6 +510,70 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
       },
     });
 
+    pi.registerTool({
+      name: EVAL_TOOL,
+      label: "Sandbox eval",
+      description:
+        "Run a Python cell inside the lowbox sandbox. Variables, imports and functions persist between calls, " +
+        "top-level await works, and the last expression is printed. Files and programs are reached with ordinary Python. " +
+        "Helpers: completion(prompt, model='smol'|'default'|'slow', system=None, schema=None) asks a model; " +
+        "judge(value, question) returns a bool; display(value) shows a PIL image, PNG/JPEG bytes or image path. " +
+        "omp's eval helpers (tool.*, agent, browser) do not exist here. For a browser (needs the playwright package): " +
+        "b = launch_browser(); page = b.new_page(); page.goto(url); display(page.screenshot()). " +
+        "It is headless Edge inside the sandbox, so the profile's network rules apply; use Playwright's sync API. " +
+        "timeout is in seconds (default 30); exceeding it, or reset, discards all variables.",
+      approval: "exec",
+      loadMode: "essential",
+      defaultInactive: true,
+      parameters: z.object({
+        code: z.string(),
+        timeout: z.number().optional(),
+        reset: z.boolean().optional(),
+      }),
+      async execute(_toolCallId, params, signal, onUpdate, ctx) {
+        uiContext = ctx;
+        if (starting) await starting;
+        const sandbox = active;
+        if (!sandbox) throw new LowboxError("no lowbox sandbox is active; run /lowbox start");
+        const python = sandbox.built.python;
+        if (!python) {
+          throw new LowboxError("sandbox_eval needs a Python: set pythonPath or add python to tools");
+        }
+        const { code, timeout, reset } = params as { code: string; timeout?: number; reset?: boolean };
+        let kernel = await sandbox.kernel?.catch(() => undefined);
+        if (reset) await kernel?.kill();
+        if (!kernel || kernel.dead) {
+          sandbox.kernel = Kernel.start(sandbox.client, sandbox.sandboxId, python, sandbox.workspace);
+          kernel = await sandbox.kernel;
+        }
+        void approval.pump();
+        const transcript = tail();
+        let calls = 0;
+        const result = await kernel.run(code, {
+          signal,
+          timeoutMs: Math.round((timeout && timeout > 0 ? timeout : DEFAULT_CELL_TIMEOUT_S) * 1000),
+          onText: (chunk) => {
+            transcript.append(chunk);
+            onUpdate?.({ content: [{ type: "text", text: transcript.toString() }], details: { failed: false } });
+          },
+          onCall: async (method, args, cancelled) => {
+            if (method !== "completion") throw new LowboxError(`unknown helper: ${method}`);
+            if (++calls > MAX_CALLS_PER_CELL) {
+              throw new LowboxError(`a cell may make at most ${MAX_CALLS_PER_CELL} model requests`);
+            }
+            return deps.complete(parseCompletionRequest(args), ctx, cancelled);
+          },
+        });
+        let text = transcript.toString() || (result.images.length ? "" : "(no output)");
+        if (result.failed) text += "\n[cell failed]";
+        return {
+          content: [{ type: "text" as const, text }, ...result.images],
+          details: { failed: result.failed },
+          ...(result.failed ? { isError: true } : {}),
+        };
+      },
+    });
+
     pi.on("tool_call", (event, ctx) => {
       uiContext = ctx;
       if (!engaged()) return;
@@ -692,7 +775,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
             if (stopped) await destroy(stopped, ctx);
             active = undefined;
             approval.dispose();
-            await offerDesktopTools(false);
+            await offerSandboxTools(undefined);
             startupError = undefined;
             if (command === "off") disabled = true;
             setStatus(ctx);
