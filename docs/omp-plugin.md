@@ -65,17 +65,24 @@ python -m pip install --target $env:LOCALAPPDATA\lowbox\python playwright
 omp plugin config set omp-lowbox pythonPackages "$env:LOCALAPPDATA\lowbox\python"
 ```
 
-The browser works on the `local` host. In an MXC session, which `ownSession`
-uses, Edge hangs. A headless browser opens no window, so `local` does not put
-anything on your desktop.
+Edge hangs in an MXC session, which `ownSession` uses. Install Chromium's
+headless shell beside the Python packages and `launch_browser()` uses it on
+both `local` and MXC:
 
-`launch_browser()` starts headless Edge inside the sandbox, so the profile's file
-and network rules apply to it. Edge runs without its own sandbox, which cannot
-nest inside lowbox. A hostile page could reach whatever the lowbox sandbox can,
+```powershell
+$env:PYTHONPATH = "$env:LOCALAPPDATA\lowbox\python"
+$env:PLAYWRIGHT_BROWSERS_PATH = "$env:PYTHONPATH\browsers"
+C:\Python39\python.exe -m playwright install --only-shell chromium
+```
+
+`launch_browser()` starts a headless browser inside the sandbox, so the profile's
+file and network rules apply to it. It is Edge unless the shell is installed. The
+browser runs without its own sandbox, which cannot nest inside lowbox. A hostile page could reach whatever the lowbox sandbox can,
 including a writable project folder. With `networkMode` `none`, the browser can
 open only local files.
 
-Edge asks for many files under your user folder as it starts. Choose "Deny for
+The browser asks for files outside the sandbox as it starts, Edge for many more
+than the shell. Choose "Deny for
 session" for requests you do not want to allow.
 
 ## Starting the broker

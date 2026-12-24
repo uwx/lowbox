@@ -8,10 +8,12 @@ with the RS control character.
 import ast
 import asyncio
 import base64
+import glob
 import inspect
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -88,22 +90,37 @@ def display(value):
         print(repr(value))
 
 
+def _browser():
+    """Chromium's headless shell if installed beside the packages, else Edge.
+
+    Edge hangs at startup in an MXC session, so only the shell works there.
+    """
+    pattern = os.path.join("browsers", "chromium_headless_shell-*", "chrome-headless-shell-win64", "chrome-headless-shell.exe")
+    for root in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        found = glob.glob(os.path.join(glob.escape(root), pattern)) if root else []
+        if found:
+            return max(found, key=lambda path: int(re.search(r"headless_shell-(\d+)", path).group(1)))
+    return os.path.join(os.environ["ProgramFiles(x86)"], "Microsoft", "Edge", "Application", "msedge.exe")
+
+
 def launch_browser(timeout=20):
-    """A Playwright browser: headless Edge running inside this sandbox.
+    """A Playwright browser: headless Chromium running inside this sandbox.
 
     Playwright's own launch talks to the browser over pipes, which does not work
-    in an AppContainer, so Edge listens on a loopback port instead. Edge's own
+    in an AppContainer, so the browser listens on a loopback port instead. Its own
     sandbox cannot nest and is off; this sandbox confines it.
     """
     global _playwright
     from playwright.sync_api import sync_playwright
 
-    edge = os.path.join(os.environ["ProgramFiles(x86)"], "Microsoft", "Edge", "Application", "msedge.exe")
-    profile = tempfile.mkdtemp(prefix="edge-")
-    args = [edge, "--headless", "--no-sandbox", "--no-first-run", "--remote-debugging-port=0", "--user-data-dir=" + profile]
+    executable = _browser()
+    profile = tempfile.mkdtemp(prefix="browser-")
+    args = [executable, "--headless", "--no-sandbox", "--no-first-run", "--remote-debugging-port=0", "--user-data-dir=" + profile]
     if os.environ.get("HTTPS_PROXY"):  # `filtered` networking
         args.append("--proxy-server=" + os.environ["HTTPS_PROXY"])
-    process = subprocess.Popen(args + ["about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Chromium otherwise tries to write its log beside its executable.
+    env = dict(os.environ, CHROME_LOG_FILE=os.path.join(profile, "chrome.log"))
+    process = subprocess.Popen(args + ["about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     port_file = os.path.join(profile, "DevToolsActivePort")
     deadline = time.monotonic() + timeout
     while True:
@@ -116,7 +133,7 @@ def launch_browser(timeout=20):
             pass
         if process.poll() is not None or time.monotonic() > deadline:
             process.kill()
-            raise RuntimeError("Edge did not open its debugging port")
+            raise RuntimeError(executable + " did not open its debugging port")
         time.sleep(0.1)
     if _playwright is None:
         _playwright = sync_playwright().start()

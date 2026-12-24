@@ -520,7 +520,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
         "judge(value, question) returns a bool; display(value) shows a PIL image, PNG/JPEG bytes or image path. " +
         "omp's eval helpers (tool.*, agent, browser) do not exist here. For a browser (needs the playwright package): " +
         "b = launch_browser(); page = b.new_page(); page.goto(url); display(page.screenshot()). " +
-        "It is headless Edge inside the sandbox, so the profile's network rules apply; use Playwright's sync API. " +
+        "It is a headless Chromium inside the sandbox, so the profile's network rules apply; use Playwright's sync API. " +
         "timeout is in seconds (default 30); exceeding it, or reset, discards all variables.",
       approval: "exec",
       loadMode: "essential",
