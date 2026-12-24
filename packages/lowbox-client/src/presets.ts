@@ -3,6 +3,7 @@ import path from "node:path";
 import { LowboxError } from "./errors.ts";
 import { lookupEnv } from "./policy.ts";
 import { type HostKind, protectedRootName } from "./profile.ts";
+import { findPythons, sandboxCanRead } from "./python.ts";
 
 const win = path.win32;
 
@@ -88,8 +89,11 @@ export function resolveToolPresets(names: string[], opts: PresetOptions): Preset
     const preset = PRESETS[name];
     if (!preset) throw new LowboxError(`unknown tool preset "${name}" (${Object.keys(PRESETS).join(", ")}, custom)`);
     const dirs = [...pathDirectories(env), ...preset.common(env).filter((dir): dir is string => !!dir)];
+    const pythons = name === "python" ? findPythons(env) : [];
+    const python = pythons.find((file) => sandboxCanRead(file, env)) ?? pythons[0];
     const candidates = [
       ...(opts.toolPaths?.[name] ? [opts.toolPaths[name]] : []),
+      ...(python ? [python] : []),
       ...dirs.flatMap((dir) => preset.executables.map((exe) => win.join(dir, exe))),
     ];
     const executable = candidates.find(isFile);

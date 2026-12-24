@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   buildProfile,
   type DesktopMode,
+  findPythons,
   type HostKind,
   installRoot,
   isFile,
@@ -15,6 +16,7 @@ import {
   pathDirectories,
   renderProfileSummary,
   resolveToolPresets,
+  sandboxCanRead,
   type Tier,
   validateProfile,
   type WorkspaceAccess,
@@ -177,8 +179,14 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
   if (shell.kind === "bash" && local) {
     read.push(`${installRoot(shell.executable).replaceAll("\\", "/")}/**`);
   }
-  const python = settings.pythonPath || presets.resolved.find((preset) => preset.name === "python")?.executable;
-  if (settings.pythonPath) read.push(`${win.dirname(settings.pythonPath).replaceAll("\\", "/")}/**`);
+  let python = settings.pythonPath || presets.resolved.find((preset) => preset.name === "python")?.executable;
+  let unreadablePython: string | undefined;
+  if (!python && local) {
+    const found = findPythons(ctx.env);
+    python = found.find((file) => sandboxCanRead(file, ctx.env));
+    if (!python) unreadablePython = found[0];
+  }
+  if (python) read.push(`${win.dirname(python).replaceAll("\\", "/")}/**`);
   if (settings.pythonPackages) read.push(`${settings.pythonPackages.replaceAll("\\", "/")}/**`);
   const executables = presets.resolved.map((preset) => preset.executable);
   if (python && local) executables.push(python);
@@ -231,6 +239,12 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
   });
   if (settings.allowHostTools.length) {
     lines.push(`Host tools allowed OUTSIDE the sandbox: ${settings.allowHostTools.join(", ")}`);
+  }
+  if (unreadablePython) {
+    lines.push(
+      `sandbox_eval is off: sandboxes cannot read ${unreadablePython}. To allow it, run as administrator: ` +
+        `icacls "${win.dirname(unreadablePython)}" /grant "*S-1-15-2-1:(OI)(CI)RX"`,
+    );
   }
   return { profile, shell, summary: lines.join("\n"), ...(python ? { python } : {}) };
 }

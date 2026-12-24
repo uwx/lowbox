@@ -166,7 +166,7 @@
       "pythonPath": {
         "type": "string",
         "default": "",
-        "description": "python.exe for sandbox_eval; default the python tool preset"
+        "description": "python.exe for sandbox_eval; default detected from python or py on PATH"
       },
       "pythonPackages": {
         "type": "string",

@@ -537,7 +537,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
         if (!sandbox) throw new LowboxError("no lowbox sandbox is active; run /lowbox start");
         const python = sandbox.built.python;
         if (!python) {
-          throw new LowboxError("sandbox_eval needs a Python: set pythonPath or add python to tools");
+          throw new LowboxError("sandbox_eval found no Python 3.8+ that sandboxes can read; set pythonPath");
         }
         const { code, timeout, reset } = params as { code: string; timeout?: number; reset?: boolean };
         let kernel = await sandbox.kernel?.catch(() => undefined);

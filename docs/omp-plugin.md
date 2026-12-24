@@ -40,10 +40,19 @@ settings and confirm before it is created. Your deny rules are kept.
 
 `sandbox_eval` runs Python cells inside the sandbox. Variables persist until the
 sandbox closes, a cell times out, or the agent asks for a reset. The tool appears
-when the sandbox has a Python, from `pythonPath` or the `python` preset.
+when the sandbox has a Python.
+
+Without `pythonPath`, the plugin uses the first suitable `python` on your `PATH`,
+then those the `py` launcher lists. It needs a full Python 3.8 or later, not a
+virtual environment. The sandbox gets read access to that Python's folder.
 
 The Python must be readable by sandboxed processes. One under `Program Files` or
-your user folder works. One in a folder such as `C:\Python39` does not.
+your user folder works. One in a folder such as `C:\Python311` does not until you
+run this as administrator, which lets every AppContainer app read the folder:
+
+```powershell
+icacls C:\Python311 /grant "*S-1-15-2-1:(OI)(CI)RX"
+```
 
 Cells have these helpers:
 
@@ -114,7 +123,7 @@ Set a value with `omp plugin config set omp-lowbox <key> <value>`, or in
 | `lowboxPipe` | empty | broker pipe override |
 | `autoSpawn` | `true` | start `lowboxd` when nothing listens on the pipe |
 | `lowboxdPath` | `%LOCALAPPDATA%\lowbox\bin\lowboxd.exe` | broker to start |
-| `pythonPath` | empty | `python.exe` for `sandbox_eval` |
+| `pythonPath` | detected | `python.exe` for `sandbox_eval` |
 | `pythonPackages` | empty | package folder for `sandbox_eval` |
 | `allowHostTools` | empty | comma-separated host tools allowed while sandboxed |
 
