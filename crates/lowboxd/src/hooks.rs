@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lowbox_proto::hook::{self, Header, Reply, RequestMeta};
+use lowbox_proto::hook::{self, Header, Reply, RequestMeta, FLAG_LOOKUP};
 use lowbox_proto::rpc::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -32,6 +32,10 @@ use crate::profile::{FileRule, InjectMode, ProbePolicy, UncPolicy};
 use crate::sandbox::{process_image, Sandbox};
 use crate::util;
 
+/// NtCreateFile disposition: fail unless the file exists.
+const FILE_OPEN: u32 = 1;
+/// NtCreateFile disposition: fail if the file exists.
+const FILE_CREATE: u32 = 2;
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
@@ -138,6 +142,34 @@ pub fn spawn_hook_server(
 }
 
 use std::os::windows::io::AsRawHandle;
+
+/// The folder of each process's last quietly refused probe. When a file's
+/// attributes are refused, programs look the name up by listing its folder
+/// (`stat` in the C runtime and Python, `GetFileAttributes` callers). That is
+/// the same question, so it gets the same answer, once.
+#[derive(Default)]
+pub struct RefusedProbes(std::sync::Mutex<std::collections::HashMap<u32, String>>);
+
+impl RefusedProbes {
+    const MAX_PROCESSES: usize = 256;
+
+    fn refused(&self, pid: u32, target_key: &str) {
+        let Some((folder, name)) = target_key.rsplit_once('\\') else { return };
+        if name.is_empty() {
+            return;
+        }
+        let mut last = self.0.lock().unwrap();
+        if last.len() >= Self::MAX_PROCESSES {
+            last.clear();
+        }
+        last.insert(pid, folder.to_string());
+    }
+
+    /// Whether listing `target_key` only repeats the last probe of `pid`.
+    fn repeats(&self, pid: u32, target_key: &str) -> bool {
+        self.0.lock().unwrap().remove(&pid).is_some_and(|folder| folder == target_key.trim_end_matches('\\'))
+    }
+}
 
 fn pid_in_sandbox_job(sandbox: &Sandbox, pid: u32) -> bool {
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
@@ -337,7 +369,8 @@ async fn handle_access_request(
     // Standing access and session/always grants.
     let standing = policy.standing(&path, need_write);
     let grant = sandbox.grants.match_file(&path, need_write);
-    let uncovered = matches!(standing, FileRule::None) && grant.is_none();
+    let may_list = !need_write && sandbox.grants.may_list(&target_key);
+    let uncovered = matches!(standing, FileRule::None) && grant.is_none() && !may_list;
 
     // UNC policy: standing/grants may explicitly cover it; otherwise use unc setting.
     if uncovered && paths::is_unc(&path) {
@@ -347,8 +380,44 @@ async fn handle_access_request(
         }
     }
 
+    // `cmd` reads a volume's name and serial number for `dir`, `del` and programs
+    // started by full path, and fails without them. An attribute-only handle to
+    // the root gives those, but cannot list the root or open anything below it.
+    let volume_query = probe && !need_write && paths::is_drive_root(&path);
+
+    // `ls -l`, `stat` and `cp` open files like this, and as plain readers when
+    // it is refused. Asking whether they may write would mislead.
+    if uncovered
+        && meta.disposition == FILE_OPEN
+        && reads_and_keeps_timestamps(meta.desired_access)
+        && (!matches!(policy.standing(&path, false), FileRule::None)
+            || sandbox.grants.match_file(&path, false).is_some())
+    {
+        deny_event("read_only", None);
+        return Reply::Deny(STATUS_ACCESS_DENIED);
+    }
+
+    // `mkdir -p` with a full path creates every folder from the drive down and
+    // goes on when one exists. The sandbox knows the folders above its own do,
+    // so telling it that, or their attributes, reveals nothing.
+    let above_granted = uncovered && policy.is_above_granted(&path);
+    if above_granted && meta.disposition == FILE_CREATE && paths::is_directory(&path) {
+        return Reply::Deny(STATUS_OBJECT_NAME_COLLISION);
+    }
+
+    // Looking up the next folder of a path the sandbox knows is not a listing.
+    // The handle reads attributes only; the hook asks again to list with it.
+    let (meta, probe) = if above_granted && !need_write && !probe && meta.flags & FLAG_LOOKUP != 0 {
+        let desired_access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | meta.desired_access & READ_CONTROL;
+        (RequestMeta { desired_access, ..meta }, true)
+    } else {
+        (meta, probe)
+    };
+
     let allow_write;
-    if !uncovered {
+    if uncovered && (volume_query || (above_granted && probe && !need_write)) {
+        allow_write = false;
+    } else if !uncovered {
         allow_write = match &standing {
             FileRule::Allow { write, .. } => *write,
             _ => need_write,
@@ -368,6 +437,11 @@ async fn handle_access_request(
     } else {
         // Attribute-only probes: deny quietly by default.
         if probe && policy.profile.filesystem.probe == ProbePolicy::DenyQuietly {
+            sandbox.refused_probes.refused(pid, &target_key);
+            deny_event("probe", None);
+            return Reply::Deny(STATUS_ACCESS_DENIED);
+        }
+        if sandbox.refused_probes.repeats(pid, &target_key) && !need_write {
             deny_event("probe", None);
             return Reply::Deny(STATUS_ACCESS_DENIED);
         }
@@ -1091,6 +1165,12 @@ fn open_and_duplicate(
     Ok(dup as usize as u64)
 }
 
+/// Reading that also asks for the right to set timestamps, which programs use to
+/// leave the last access time alone, and nothing else that writes.
+fn reads_and_keeps_timestamps(access: u32) -> bool {
+    access & WRITE_BITS == FILE_WRITE_ATTRIBUTES && access & (GENERIC_READ | FILE_READ_DATA) != 0
+}
+
 /// Map generic access bits to the specific rights the kernel grants, so the
 /// masked mask passed to DuplicateHandle is a subset of the source handle.
 fn materialize_generic_access(mut a: u32) -> u32 {
@@ -1121,4 +1201,32 @@ fn materialize_generic_access(mut a: u32) -> u32 {
 fn _unused2() {
     let _ = OPEN_EXISTING;
     let _ = util::last_error;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_read_that_may_set_timestamps_is_downgraded() {
+        assert!(reads_and_keeps_timestamps(0x8010_0180)); // busybox `ls -l`
+        assert!(!reads_and_keeps_timestamps(0x8010_0080), "a plain read");
+        assert!(!reads_and_keeps_timestamps(0x0010_0100), "`touch` only sets timestamps");
+        assert!(!reads_and_keeps_timestamps(0xC010_0180), "also writes");
+        assert!(!reads_and_keeps_timestamps(0x8011_0180), "also deletes");
+    }
+
+    #[test]
+    fn only_the_folder_of_the_last_probe_is_a_repeat_and_only_once() {
+        let probes = RefusedProbes::default();
+        assert!(!probes.repeats(1, r"w:\other"));
+        probes.refused(1, r"w:\other\src");
+        assert!(!probes.repeats(2, r"w:\other"), "another process");
+        assert!(probes.repeats(1, r"w:\other"));
+        assert!(!probes.repeats(1, r"w:\other"), "asking again is a real request");
+        probes.refused(1, r"w:\other\src");
+        assert!(!probes.repeats(1, r"w:\"), "not the folder itself");
+        probes.refused(1, r"w:\other");
+        assert!(probes.repeats(1, r"w:\"), "the root keeps its separator");
+    }
 }

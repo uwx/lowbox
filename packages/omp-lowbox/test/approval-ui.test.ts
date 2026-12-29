@@ -70,6 +70,18 @@ describe("decisions", () => {
   });
 });
 
+test("an unanswered request is denied, although omp's own timeout picks the highlighted option", async () => {
+  const h = setup(undefined);
+  h.context.fake.ui.select = (_title, options, dialog) => {
+    const { promise, resolve } = Promise.withResolvers<string | undefined>();
+    if (dialog?.timeout) setTimeout(() => resolve(options[0]!.label), dialog.timeout);
+    dialog?.signal?.addEventListener("abort", () => resolve(undefined));
+    return promise;
+  };
+  await h.request({ deadline: new Date(Date.now() + 60).toISOString() });
+  expect(h.responses()).toEqual([{ request_id: "ap_1", decision: "deny" }]);
+});
+
 test("headless sessions deny and warn", async () => {
   const h = setup("Allow once");
   h.context.fake.hasUI = false;

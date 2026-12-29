@@ -119,6 +119,7 @@ pub struct Sandbox {
     pub hook_pipe: String,
     pub hook_task: Mutex<Option<tokio::task::AbortHandle>>,
     pub frames: crate::frames::Frames,
+    pub refused_probes: crate::hooks::RefusedProbes,
     pub grants: Arc<Grants>,
     pub wfp_guard: Mutex<Option<crate::wfp::WfpGuard>>,
     pub proxy_port: AtomicU16,
@@ -332,6 +333,25 @@ pub async fn create_sandbox(
         .map_err(|e| (err::INVALID_PARAMS, e))?;
     let policy = Arc::new(policy);
 
+    // The inner broker of a session host works on roots the outer one checked.
+    let limit = profile.filesystem.max_tree_entries;
+    if limit > 0 && !broker.inner.load(Ordering::SeqCst) {
+        let roots = granted_roots(&policy, host_kind, &workspace);
+        let too_big = tokio::task::spawn_blocking(move || root_over_limit(&roots, limit))
+            .await
+            .map_err(|e| (err::INTERNAL_ERROR, format!("count files: {e}")))?;
+        if let Some(root) = too_big {
+            return Err((
+                err::INVALID_PARAMS,
+                format!(
+                    "{root} is too large to sandbox: the granted folders hold more than {limit} files and folders, \
+                     and lowbox has to change the permissions of each one. Use a narrower folder, such as a single \
+                     project, or raise the limit (filesystem.max_tree_entries; 0 turns it off)"
+                ),
+            ));
+        }
+    }
+
     // Save inline policy as its profile file so grants have a stable sibling.
     if let Some(pp) = &profile_path {
         if params.policy.is_some() && !pp.exists() {
@@ -460,6 +480,7 @@ pub async fn create_sandbox(
         hook_pipe: hook_pipe.clone(),
         hook_task: Mutex::new(None),
         frames: Default::default(),
+        refused_probes: Default::default(),
         grants,
         wfp_guard: Mutex::new(None),
         proxy_port: AtomicU16::new(0),
@@ -572,6 +593,96 @@ pub fn standing_roots(patterns: &[String]) -> Vec<(String, bool)> {
     out
 }
 
+/// Whether every AppContainer can already read `root`. LPAC ignores that access.
+pub fn containers_can_read(tier: Tier, root: &str, inherit: bool) -> bool {
+    tier == Tier::Appcontainer && crate::acl::already_allows(root, &["S-1-15-2-1"], MASK_READ, inherit)
+}
+
+/// Whether every signed-in user, such as an MXC session's, can already read `root`.
+pub fn users_can_read(root: &str, inherit: bool) -> bool {
+    // Authenticated Users, and Users, which contains it.
+    crate::acl::already_allows(root, &["S-1-5-11", "S-1-5-32-545"], MASK_READ, inherit)
+}
+
+/// Folders whose whole tree gets new permissions when the sandbox is created.
+fn granted_roots(
+    policy: &Policy,
+    host: Option<crate::hosts::HostKind>,
+    workspace: &str,
+) -> Vec<String> {
+    use crate::hosts::HostKind;
+    // Other rules name paths inside the guest.
+    if matches!(host, Some(kind) if kind != HostKind::MxcSession) {
+        return vec![workspace.to_string()];
+    }
+    let tier = policy.profile.sandbox.tier;
+    let mut roots = standing_roots(&policy.expanded_write);
+    if tier != Tier::Restricted {
+        roots.extend(standing_roots(&policy.expanded_read).into_iter().filter(|(root, inherit)| {
+            !containers_can_read(tier, root, *inherit)
+                || (host.is_some() && !users_can_read(root, *inherit))
+        }));
+        roots.extend(standing_roots(&policy.expanded_deny));
+    }
+    let mut roots: Vec<String> = roots
+        .into_iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(root, _)| root)
+        .collect();
+    if host.is_some() {
+        roots.push(workspace.to_string());
+    }
+    roots
+}
+
+/// The root at which the entries below `roots` exceed `limit`, if they do.
+/// Stops counting there, so a huge tree costs no more than one at the limit.
+fn root_over_limit(roots: &[String], limit: u64) -> Option<String> {
+    let key = |root: &str| format!("{}\\", paths::match_key(root).trim_end_matches('\\'));
+    let mut roots: Vec<(String, &String)> = roots.iter().map(|r| (key(r), r)).collect();
+    roots.sort();
+    let mut counted: Option<String> = None;
+    let mut entries = 0u64;
+    for (key, root) in roots {
+        // Sorted, so a parent comes right before everything below it.
+        if counted.as_deref().is_some_and(|parent| key.starts_with(parent)) {
+            continue;
+        }
+        // Without WRITE_DAC the grant fails at the root and walks nothing.
+        if !can_change_dacl(root) {
+            continue;
+        }
+        counted = Some(key);
+        let mut pending = vec![PathBuf::from(paths::to_long_path(root))];
+        while let Some(dir) = pending.pop() {
+            let Ok(children) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for child in children.flatten() {
+                entries += 1;
+                if entries > limit {
+                    return Some(root.clone());
+                }
+                // Links and junctions are not directories here, and not followed.
+                if child.file_type().is_ok_and(|t| t.is_dir()) {
+                    pending.push(child.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn can_change_dacl(path: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+    std::fs::OpenOptions::new()
+        .access_mode(WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(paths::to_long_path(path))
+        .is_ok()
+}
+
 fn apply_standing_grants(broker: &Arc<Broker>, sandbox: &Arc<Sandbox>, policy: &Policy) {
     if sandbox.tier == Tier::Restricted {
         // Restricted tier derives a write-restricted token + Low IL from the
@@ -588,6 +699,9 @@ fn apply_standing_grants(broker: &Arc<Broker>, sandbox: &Arc<Sandbox>, policy: &
         return;
     }
     for (root, inherit) in standing_roots(&policy.expanded_read) {
+        if containers_can_read(sandbox.tier, &root, inherit) {
+            continue;
+        }
         if let Err(e) = broker.acl.apply_ace(
             &sandbox.id,
             &root,
@@ -1654,62 +1768,7 @@ pub async fn start_exec(
         None
     };
     let launch_res: Result<(), String> = unsafe {
-        if inject {
-            let dll_c = dll_c.as_ref().unwrap();
-            let mut dlls: [*const i8; 1] = [dll_c.as_ptr()];
-            let ok = detours_sys::DetourCreateProcessWithDllsW(
-                app_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
-                cmdline_w.as_mut_ptr(),
-                null_mut(),
-                null_mut(),
-                inherit,
-                flags,
-                env_block.as_ptr() as *mut c_void,
-                cwd_w.as_ptr(),
-                &mut si as *mut STARTUPINFOEXW as *mut detours_sys::_STARTUPINFOW,
-                &mut pi as *mut PROCESS_INFORMATION as *mut detours_sys::_PROCESS_INFORMATION,
-                1,
-                dlls.as_mut_ptr(),
-                None,
-            );
-            if ok != 0 {
-                injected = true;
-                Ok(())
-            } else {
-                let err = std::io::Error::last_os_error();
-                broker.audit(
-                    Some(&sandbox.id),
-                    None,
-                    "inject_skipped",
-                    Some(&image_for_rules),
-                    None,
-                    None,
-                    Some("detours_failed"),
-                    Some(&err.to_string()),
-                );
-                // Fall back to an unhooked process.
-                let ok2 = CreateProcessW(
-                    app_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
-                    cmdline_w.as_mut_ptr(),
-                    null(),
-                    null(),
-                    inherit,
-                    flags,
-                    env_block.as_ptr() as *const c_void,
-                    cwd_w.as_ptr(),
-                    &si.StartupInfo as *const STARTUPINFOW,
-                    &mut pi,
-                );
-                if ok2 != 0 {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "CreateProcessW fallback: {}",
-                        std::io::Error::last_os_error()
-                    ))
-                }
-            }
-        } else if let Some(tok) = &restricted_token {
+        if let Some(tok) = &restricted_token {
             let ok = CreateProcessAsUserW(
                 tok.0,
                 app_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
@@ -1751,6 +1810,22 @@ pub async fn start_exec(
             }
         }
     };
+    if let (Ok(()), Some(dll)) = (&launch_res, &dll_c) {
+        // The process is still suspended. Without the DLL it runs unhooked.
+        match unsafe { lowbox_inject::attach_dll(pi.hProcess, dll) } {
+            Ok(()) => injected = true,
+            Err(e) => broker.audit(
+                Some(&sandbox.id),
+                None,
+                "inject_skipped",
+                Some(&image_for_rules),
+                None,
+                None,
+                Some("detours_failed"),
+                Some(&e.to_string()),
+            ),
+        }
+    }
 
     drop(attr_list);
     drop(launch_caps);
@@ -2793,6 +2868,22 @@ mod tests {
         assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote_arg("a b\\"), "\"a b\\\\\"");
         assert_eq!(join_argv(&["cmd".into(), "/c".into(), "echo hi".into()]), "cmd /c \"echo hi\"");
+    }
+
+    #[test]
+    fn oversized_roots_are_found_without_counting_a_folder_twice() {
+        let base = std::env::temp_dir().join(util::random_id("lowbox-count"));
+        std::fs::create_dir_all(base.join("a").join("b")).unwrap();
+        for i in 0..3 {
+            std::fs::write(base.join("a").join("b").join(i.to_string()), "").unwrap();
+        }
+        // 5 entries: a, b and three files.
+        let outer = base.to_string_lossy().to_string();
+        let nested = base.join("a").to_string_lossy().to_string();
+        let roots = [nested, outer.clone(), outer.to_uppercase()];
+        assert_eq!(root_over_limit(&roots, 5), None);
+        assert!(root_over_limit(&roots, 4).is_some_and(|r| r.eq_ignore_ascii_case(&outer)));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

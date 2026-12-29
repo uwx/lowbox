@@ -71,6 +71,9 @@ pub fn decode_frame_buffer(payload: &[u8]) -> Option<(u64, u64)> {
 pub const FLAG_PROBE: u32 = 1 << 0;
 /// Request path is a registry key path (`\REGISTRY\...`) rather than a file.
 pub const FLAG_REGISTRY: u32 = 1 << 1;
+/// The open only lists a folder, and the hook can work with a handle that reads
+/// attributes only: it answers queries for one name, and asks again to list.
+pub const FLAG_LOOKUP: u32 = 1 << 2;
 
 pub const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 pub const STATUS_SUCCESS: i32 = 0;

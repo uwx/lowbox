@@ -143,6 +143,12 @@
         "min": 1000,
         "max": 3600000
       },
+      "maxTreeEntries": {
+        "type": "number",
+        "default": 200000,
+        "description": "Refuse to sandbox folders holding more files than this; 0 turns it off",
+        "min": 0
+      },
       "keepHome": {
         "type": "boolean",
         "default": false,
@@ -161,7 +167,7 @@
       "lowboxdPath": {
         "type": "string",
         "default": "",
-        "description": "lowboxd.exe to start; default %LOCALAPPDATA%\\lowbox\\bin\\lowboxd.exe"
+        "description": "lowboxd.exe to start; default Program Files\\lowbox, then %LOCALAPPDATA%\\lowbox\\bin"
       },
       "pythonPath": {
         "type": "string",

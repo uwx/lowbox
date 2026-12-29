@@ -24,6 +24,7 @@ deny  = ["${USERPROFILE}/.ssh/**", "**/.env", "**/*.pfx"]
 on_denied = "prompt"           # prompt | deny
 probe = "deny_quietly"         # deny_quietly | prompt
 unc = "deny"                   # deny | prompt
+max_tree_entries = 200000      # refuse larger folders; 0 = no limit
 
 [registry]
 read  = ["HKCU\\Software\\MyApp\\**"]

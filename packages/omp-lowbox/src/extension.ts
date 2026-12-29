@@ -29,7 +29,8 @@ import {
   type ShellSpec,
 } from "./profile-builder.ts";
 import { loadSettings, type Settings } from "./settings.ts";
-import { spawnBroker } from "./spawn.ts";
+import { describePlan, networkService, type NetworkService, planNetworkService } from "./network-service.ts";
+import { brokerPath, spawnBroker } from "./spawn.ts";
 import type { LowboxClientLike } from "./types.ts";
 
 export interface LowboxDeps {
@@ -40,6 +41,7 @@ export interface LowboxDeps {
     connectTimeoutMs?: number;
   }): Promise<LowboxClientLike>;
   spawnBroker(settings: Settings, env: NodeJS.ProcessEnv): Promise<void>;
+  networkService: NetworkService;
   loadSettings(cwd: string): Settings;
   env: NodeJS.ProcessEnv;
   complete(request: CompletionRequest, ctx: ExtensionContext, signal: AbortSignal): Promise<unknown>;
@@ -187,6 +189,19 @@ function contextPrompt(sandbox: ActiveSandbox): string {
     `Sandbox: ${sandbox.sandboxId}; host: ${hostOf(sandbox)}; workspace: ${sandbox.workspace} (${accessOf(sandbox)}); shell: ${shell.kind}.`,
     `Read roots: ${profile.filesystem.read.join(", ")}. Write roots: ${profile.filesystem.write.join(", ")}.`,
     `Network: ${profile.network.mode}. Desktop: ${profile.ui.desktop}${profile.ui.desktop === "none" ? " (own session)" : ""}.`,
+    ...(shell.busybox
+      ? [
+          "The shell is busybox sh, with its own grep, sed, awk, find and so on. It has pipes, heredocs, [[ ]] and pipefail, " +
+            "but no arrays and no {1..3}; grep has no --include, so use find with xargs. " +
+            "Write paths as C:/dir, not /c/dir, and separate PATH entries with ;.",
+        ]
+      : []),
+    ...(shell.kind === "bash"
+      ? []
+      : [`Despite its name, \`bash\` takes ${shell.kind === "cmd" ? "cmd.exe" : "PowerShell"} syntax here.`]),
+    ...(profile.sandbox.tier === "restricted"
+      ? []
+      : ["Git Bash and other MSYS or Cygwin programs (sh, and Git's grep, sed, awk) cannot start in this sandbox."]),
     "`bash` runs inside lowbox. Native file tools only reach the workspace; other host tools are blocked.",
     "For paths outside the workspace use `bash`, so lowbox can ask the user for approval.",
     'Launch GUI apps detached (cmd /c start "" <exe> ...); they run in the sandbox session/desktop.',
@@ -204,6 +219,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
     const deps: LowboxDeps = {
       connect: (options) => LowboxClient.connect(options),
       spawnBroker,
+      networkService,
       complete,
       loadSettings: (cwd) => loadSettings({ cwd, agentDir: pi.pi.getAgentDir() }),
       env: process.env,
@@ -213,6 +229,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
     let client: LowboxClientLike | undefined;
     let active: ActiveSandbox | undefined;
     let starting: Promise<unknown> | undefined;
+    let startedAt = 0;
     let startupError: string | undefined;
     let disabled = false;
     let shuttingDown = false;
@@ -271,8 +288,38 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
       }
     }
 
+    /**
+     * Has the user approve whatever `filtered` networking still lacks. Returns the
+     * settings to connect with: the network service dictates which broker runs.
+     */
+    async function ensureNetworkService(built: BuiltProfile, settings: Settings, ctx: ExtensionContext): Promise<Settings> {
+      const { network, sandbox, host } = built.profile;
+      const onHost = host.kind === undefined || host.kind === "local" || host.kind === "mxc-session";
+      if (network.mode !== "filtered" || sandbox.tier === "restricted" || !onHost) return settings;
+      let state = await deps.networkService.query();
+      const plan = planNetworkService(state);
+      if (plan) {
+        const { title, message } = describePlan(plan);
+        if (plan.restart && !settings.autoSpawn) {
+          throw new LowboxError(`${message}\nautoSpawn is off, so stop lowboxd and start that one yourself`);
+        }
+        if (!ctx.hasUI) throw new LowboxError(`${message}\nRun /lowbox start in an interactive omp session to set it up`);
+        if (!(await ctx.ui.confirm(title, message))) {
+          throw new LowboxError('cancelled; "filtered" networking needs the lowbox-priv service');
+        }
+        await deps.networkService.apply(plan, path.win32.dirname(brokerPath(settings, deps.env)));
+        if (plan.restart) {
+          client?.close();
+          client = undefined;
+        }
+        state = await deps.networkService.query();
+        if (!state.directory || !state.running) throw new LowboxError("the lowbox-priv service did not start");
+      }
+      return { ...settings, lowboxdPath: path.win32.join(state.directory!, "lowboxd.exe") };
+    }
+
     async function createSandbox(built: BuiltProfile, settings: Settings, ctx: ExtensionContext): Promise<ActiveSandbox> {
-      const connected = await ensureClient(settings);
+      const connected = await ensureClient(await ensureNetworkService(built, settings, ctx));
       const created = await connected.sandboxCreate({
         policy: JSON.stringify(built.profile),
         workspace: ctx.cwd,
@@ -311,6 +358,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
             if (starting === marker) starting = undefined;
           });
         starting = marker;
+        startedAt = Date.now();
       }
       return promise;
     }
@@ -379,7 +427,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
       description:
         "Propose a lowbox sandbox for this session. The user sees every setting and must confirm before it is created. " +
         "Omitted fields use the configured defaults. The workspace is always the session cwd; " +
-        "tools are presets (git, es, godot, node, python, cargo); read/write are extra roots such as C:/Tools/**. " +
+        "shell auto picks busybox sh if installed, else cmd. tools are presets (git, es, godot, node, python, cargo); read/write are extra roots such as C:/Tools/**. " +
         "Use ownSession for GUI applications.",
       approval: "write",
       loadMode: "essential",
@@ -751,7 +799,7 @@ export function createLowboxExtension(overrides: Partial<LowboxDeps> = {}) {
         try {
           if (command === "status") {
             if (!active) {
-              say(starting ? "lowbox sandbox is starting." : `No active lowbox sandbox.${failClosed() ? ` autoStart failed: ${startupError}` : ""}`);
+              say(starting ? `lowbox sandbox is starting (${Math.round((Date.now() - startedAt) / 1000)}s so far). It sets permissions on every file in the workspace, so large folders take minutes.` : `No active lowbox sandbox.${failClosed() ? ` autoStart failed: ${startupError}` : ""}`);
               return;
             }
             const pending = (await active.client.approvalList(active.sandboxId)).requests.length;

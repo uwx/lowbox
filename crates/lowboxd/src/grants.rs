@@ -63,6 +63,8 @@ pub struct Grants {
     session: Mutex<Vec<StoredGrant>>,
     always: Mutex<Vec<StoredGrant>>,
     negative: Mutex<HashSet<String>>,
+    /// Folders that may be listed, without access to anything below them.
+    listings: Mutex<HashSet<String>>,
 }
 
 impl Grants {
@@ -84,7 +86,16 @@ impl Grants {
             session: Mutex::new(Vec::new()),
             always: Mutex::new(always),
             negative: Mutex::new(HashSet::new()),
+            listings: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn add_listing(&self, target_key: &str) {
+        self.listings.lock().unwrap().insert(target_key.to_string());
+    }
+
+    pub fn may_list(&self, target_key: &str) -> bool {
+        self.listings.lock().unwrap().contains(target_key)
     }
 
     pub fn list_rpc(&self) -> GrantListResult {

@@ -387,8 +387,17 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "detours-sys",
+ "lowbox-inject",
  "lowbox-proto",
  "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lowbox-inject"
+version = "0.1.0"
+dependencies = [
+ "detours-sys",
  "windows-sys 0.61.2",
 ]
 
@@ -431,6 +440,7 @@ dependencies = [
  "detours-sys",
  "globset",
  "lowbox-client",
+ "lowbox-inject",
  "lowbox-proto",
  "png",
  "rand",

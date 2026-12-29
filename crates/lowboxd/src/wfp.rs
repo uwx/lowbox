@@ -51,6 +51,11 @@ impl WfpClient {
                 }
             }
         }
+        if last.as_ref().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err("the service is not running. As administrator, run `Start-Service lowbox-priv`, or \
+                 `lowbox-setup.exe install` if it was never installed"
+                .into());
+        }
         Err(format!(
             "cannot connect to lowbox-priv at {}: {}",
             self.pipe_name,
@@ -119,6 +124,9 @@ fn read_response(file: &mut File) -> Result<PrivResponse, String> {
         if line.len() > 64 * 1024 {
             return Err("lowbox-priv response too large".into());
         }
+    }
+    if line.is_empty() {
+        return Err("the service refused this lowboxd. Run the lowboxd.exe in the service's own folder".into());
     }
     serde_json::from_slice::<PrivResponse>(&line)
         .map_err(|e| format!("malformed lowbox-priv response: {e}"))

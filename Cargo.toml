@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lowbox-proto",
+    "crates/lowbox-inject",
     "crates/lowbox-client",
     "crates/lowboxd",
     "crates/lowbox-hook",
@@ -18,6 +19,7 @@ authors = ["lowbox contributors"]
 
 [workspace.dependencies]
 lowbox-proto = { path = "crates/lowbox-proto" }
+lowbox-inject = { path = "crates/lowbox-inject" }
 lowbox-client = { path = "crates/lowbox-client" }
 
 serde = { version = "1", features = ["derive"] }

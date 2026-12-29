@@ -16,7 +16,8 @@ describe.skipIf(process.platform !== "win32")("RPC-UI frontend", () => {
     await h.command("start");
     h.fake.notify("approval.request", approvalRequest());
     const dialog = await shown.promise;
-    expect(dialog!.timeout).toBeGreaterThan(1000);
+    // omp would answer a dialog timeout with the highlighted "Allow once".
+    expect(dialog!.timeout).toBeUndefined();
     expect(dialog!.signal!.aborted).toBe(false);
     h.fake.notify("approval.resolved", { request_id: "ap_1", decision: "deny", by: "cli" });
     expect(dialog!.signal!.aborted).toBe(true);

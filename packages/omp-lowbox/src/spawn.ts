@@ -36,7 +36,12 @@ function run(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<str
 }
 
 export function brokerPath(settings: Pick<Settings, "lowboxdPath">, env: NodeJS.ProcessEnv): string {
-  return settings.lowboxdPath || path.join(env.LOCALAPPDATA ?? "", "lowbox", "bin", "lowboxd.exe");
+  if (settings.lowboxdPath) return settings.lowboxdPath;
+  // Beside the network service, which refuses any other broker.
+  const installed = path.join(env.ProgramFiles ?? "", "lowbox", "lowboxd.exe");
+  return env.ProgramFiles && existsSync(installed)
+    ? installed
+    : path.join(env.LOCALAPPDATA ?? "", "lowbox", "bin", "lowboxd.exe");
 }
 
 /** Starts a broker that outlives this process and is never elevated. */

@@ -17,8 +17,8 @@ use windows_sys::Win32::Security::{
     SYSTEM_MANDATORY_LABEL_ACE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
-    WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 
@@ -29,6 +29,8 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 
+/// Tells that a file exists and of what kind, not what it holds.
+pub const MASK_ATTRIBUTES: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 pub const MASK_READ: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 pub const MASK_WRITE: u32 =
     FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
@@ -204,6 +206,57 @@ impl AclManager {
             }
         }
         Ok(n)
+    }
+}
+
+/// Whether `path` already grants `mask` to one of `sids`, for its whole tree if
+/// `inherit`, so that adding an ACE (and walking the tree) would change nothing.
+pub fn already_allows(path: &str, sids: &[&str], mask: u32, inherit: bool) -> bool {
+    let Ok(sids) = sids.iter().map(|s| string_to_sid(s)).collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    let wpath = wide_null(&crate::paths::to_long_path(path));
+    let needed = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
+    unsafe {
+        let mut pdacl: *mut ACL = std::ptr::null_mut();
+        let mut psd: *mut c_void = std::ptr::null_mut();
+        let err = GetNamedSecurityInfoW(
+            wpath.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut pdacl,
+            std::ptr::null_mut(),
+            &mut psd,
+        );
+        if err != ERROR_SUCCESS {
+            return false;
+        }
+        let mut allowed = false;
+        let count = if pdacl.is_null() { 0 } else { (*pdacl).AceCount as u32 };
+        for i in 0..count {
+            let mut pace: *mut c_void = std::ptr::null_mut();
+            if GetAce(pdacl, i, &mut pace) == 0 {
+                continue;
+            }
+            let ace = pace as *const ACCESS_ALLOWED_ACE;
+            let header = (*ace).Header;
+            if header.AceType == ACCESS_DENIED_ACE_TYPE {
+                // Whom it hits is not worth working out; grant explicitly.
+                allowed = false;
+                break;
+            }
+            let flags = header.AceFlags;
+            let sid = &(*ace).SidStart as *const u32 as PSID;
+            allowed |= header.AceType == ACCESS_ALLOWED_ACE_TYPE
+                && flags & windows_sys::Win32::Security::INHERIT_ONLY_ACE as u8 == 0
+                && (!inherit || flags & needed == needed)
+                && (*ace).Mask & mask == mask
+                && sids.iter().any(|s| sid_eq_ptr(sid, s.as_psid()));
+        }
+        LocalFree(psd);
+        allowed
     }
 }
 
@@ -613,6 +666,24 @@ mod tests {
         // File still exists and is readable.
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "hi");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_access_is_recognized_only_when_it_covers_the_grant() {
+        let dir = temp_dir("allows");
+        let path = dir.to_string_lossy().to_string();
+        let sid = "S-1-15-2-1";
+        assert!(!already_allows(&path, &[sid], MASK_READ, true));
+        modify_dacl(&path, Some((sid, MASK_READ, false, false)), None, false).unwrap();
+        assert!(already_allows(&path, &[sid], MASK_READ, false));
+        assert!(!already_allows(&path, &[sid], MASK_READ, true), "not inherited by children");
+        modify_dacl(&path, Some((sid, MASK_READ, false, true)), None, true).unwrap();
+        assert!(already_allows(&path, &["S-1-5-7", sid], MASK_READ, true));
+        assert!(!already_allows(&path, &[sid], MASK_WRITE, true));
+        assert!(!already_allows(&path, &["S-1-5-7"], MASK_READ, true));
+        modify_dacl(&path, Some(("S-1-5-7", MASK_WRITE, true, true)), None, true).unwrap();
+        assert!(!already_allows(&path, &[sid], MASK_READ, true), "a deny ACE may override it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

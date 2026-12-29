@@ -70,7 +70,8 @@ export class Kernel {
     const handle = await client.spawnExec({
       sandbox_id: sandboxId,
       // -B: caching bytecode beside library files would raise an approval request per module.
-      argv: [python, "-B", "-u", "-X", "utf8", "-c", DRIVER],
+      // -S: the driver adds site-packages itself, without folders outside this Python.
+      argv: [python, "-S", "-B", "-u", "-X", "utf8", "-c", DRIVER],
       cwd,
       stdin: "pipe",
       // The kernel lives as long as the sandbox; each cell has its own limit.

@@ -28,6 +28,9 @@ For standing rules, lowbox adds permissions to the named folders and records
 each change in `state.db` before making it. Destroying the sandbox removes those
 changes, and so does the next broker start after a crash.
 
+For MXC sessions the session's user may also read the attributes of the folders
+above the named ones, but not list them.
+
 ## Hook DLL
 
 The hook is loaded before a process runs its first instruction. It intercepts
@@ -37,6 +40,9 @@ file opens, registry opens and child process creation.
 - When Windows denies an open, the hook asks the broker. The broker checks the
   rules, asks you if needed, opens the object itself and hands over the handle.
 - "Allow always" adds a permission, and the process retries.
+- Looking up one name in a folder above the project, as `cmd`, `xcopy` and .NET
+  do to resolve their own path, is answered from that file's attributes. The
+  handle they get cannot list the folder; listing it needs approval.
 - An AppContainer may only create named pipes under `LOCAL\`. A refused pipe
   name is created there, and the same process opens it there. Without this,
   Node programs hang when they capture a child's output.
@@ -51,7 +57,10 @@ The hook DLL also copies presented GPU frames for [screenshots](gui.md).
 ## Approvals
 
 Identical requests are merged. After more than 20 are waiting for one sandbox,
-new ones wait behind a single summary request. Read-only probes are denied
+new ones wait behind a single summary request. Reading the name and serial number
+of a drive is allowed, because `cmd` needs them, and so is checking that a folder
+above a granted one exists. Other read-only probes, and the
+folder listing programs fall back to when a probe fails, are denied
 without asking by default.
 
 ## Network

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildProfileFromDesignInput, buildProfileFromSettings } from "../src/profile-builder.ts";
 import { DEFAULT_SETTINGS, type Settings } from "../src/settings.ts";
@@ -44,12 +45,82 @@ describe("settings profile", () => {
     }
   });
 
+  test("an MSYS bash is refused where it cannot run, another bash is not", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "lowbox-msys-"));
+    try {
+      for (const dir of ["Git/bin", "Git/usr/bin", "other"]) mkdirSync(path.join(root, dir), { recursive: true });
+      writeFileSync(path.join(root, "Git/usr/bin/msys-2.0.dll"), "");
+      const git = path.join(root, "Git", "bin", "bash.exe");
+      for (const shellPath of [git, path.join(root, "Git", "usr", "bin", "bash.exe")]) {
+        expect(() => buildProfileFromSettings(settings({ shellPath }), ctx)).toThrow("cannot run in the appcontainer tier");
+      }
+      expect(buildProfileFromSettings(settings({ shellPath: git, tier: "restricted" }), ctx).shell.kind).toBe("bash");
+      const other = path.join(root, "other", "bash.exe");
+      expect(buildProfileFromSettings(settings({ shellPath: other }), ctx).shell.executable).toBe(other);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("busybox is the bash of AppContainer tiers and only its file is granted", () => {
+    const local = mkdtempSync(path.join(tmpdir(), "lowbox-busybox-"));
+    const busybox = path.join(local, "lowbox", "bin", "busybox.exe");
+    try {
+      mkdirSync(path.dirname(busybox), { recursive: true });
+      writeFileSync(busybox, "");
+      const withBusybox = { ...ctx, env: { ...ctx.env, LOCALAPPDATA: local } };
+      for (const shell of ["auto", "bash"] as const) {
+        const built = buildProfileFromSettings(settings({ shell }), withBusybox);
+        expect(built.shell).toEqual({ kind: "bash", executable: busybox, args: ["sh", "-c"], busybox: true });
+        expect(built.profile.filesystem.read.filter((rule) => rule.includes("lowbox/bin"))).toEqual([
+          busybox.replaceAll("\\", "/"),
+        ]);
+      }
+      expect(buildProfileFromSettings(settings({ shell: "cmd" }), withBusybox).shell.kind).toBe("cmd");
+      expect(buildProfileFromSettings(settings({ tier: "restricted" }), withBusybox).shell.busybox).toBeUndefined();
+    } finally {
+      rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  test("git uses busybox as its shell and keeps the user's configuration", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "lowbox-git-"));
+    try {
+      const files = ["Git/cmd/git.exe", "Git/mingw64/bin/git.exe", "local/lowbox/bin/busybox.exe", "home/.gitconfig"];
+      for (const file of files) {
+        mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        writeFileSync(path.join(root, file), "");
+      }
+      const env = {
+        ...ctx.env,
+        PATH: path.join(root, "Git", "cmd"),
+        LOCALAPPDATA: path.join(root, "local"),
+        USERPROFILE: path.join(root, "home"),
+      };
+      const { set } = buildProfileFromSettings(settings({ tools: ["git"] }), { ...ctx, env }).profile.env;
+      const dirs = set.PATH!.split(";");
+      const at = (dir: string) => dirs.indexOf(path.join(root, dir));
+      expect(at("local/lowbox/bin/sh")).toBeGreaterThan(0);
+      expect(at("Git/mingw64/bin")).toBeGreaterThan(at("local/lowbox/bin/sh"));
+      expect(at("Git/cmd")).toBeGreaterThan(at("Git/mingw64/bin"));
+      expect(set).toMatchObject({
+        HOME: "${SANDBOX_HOME}",
+        USERPROFILE: "${SANDBOX_HOME}",
+        GIT_CONFIG_GLOBAL: path.join(root, "home", ".gitconfig"),
+        MSYSTEM: "MINGW64",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("shell selection", () => {
     expect(buildProfileFromSettings(settings({ shell: "powershell" }), ctx).shell.kind).toBe("powershell");
     const explicit = buildProfileFromSettings(settings({ shellPath: "D:\\Git\\bin\\bash.exe" }), ctx);
     expect(explicit.shell).toMatchObject({ kind: "bash", args: ["-c"] });
     expect(explicit.profile.filesystem.read).toContain("D:/Git/**");
-    expect(() => buildProfileFromSettings(settings({ shell: "bash" }), ctx)).toThrow("no bash.exe");
+    expect(() => buildProfileFromSettings(settings({ shell: "bash" }), ctx)).toThrow("busybox");
+    expect(() => buildProfileFromSettings(settings({ shell: "bash", tier: "restricted" }), ctx)).toThrow("no bash.exe");
   });
 
   test("invalid roots fail before anything is created", () => {

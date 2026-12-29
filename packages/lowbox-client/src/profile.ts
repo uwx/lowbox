@@ -37,6 +37,8 @@ export interface FilesystemSection {
   on_denied: "prompt" | "deny";
   probe: "deny_quietly" | "prompt";
   unc: "deny" | "prompt";
+  /** Refuse larger trees; 0 is unlimited, and unset is the broker's default. */
+  max_tree_entries?: number;
 }
 
 export interface RegistrySection {
@@ -114,6 +116,7 @@ export interface ProfileInput {
   clipboard?: UiSection["clipboard"];
   process?: Partial<ProcessSection>;
   approvalTimeoutMs?: number;
+  maxTreeEntries?: number;
   env?: Partial<EnvSection>;
 }
 
@@ -203,6 +206,7 @@ export function buildProfile(input: ProfileInput, env: NodeJS.ProcessEnv = proce
       on_denied: "prompt",
       probe: "deny_quietly",
       unc: "deny",
+      ...(input.maxTreeEntries !== undefined ? { max_tree_entries: input.maxTreeEntries } : {}),
     },
     registry: {
       read: unique(input.registry?.read),

@@ -100,6 +100,35 @@ With `autoSpawn` on, the plugin starts `lowboxd` when none is running. The broke
 has no window, is not elevated even if `omp` is, and stays running after `omp`
 exits. Its log is discarded, so run `lowboxd` yourself to read it.
 
+## Network filtering
+
+With `networkMode` `filtered`, the plugin checks for the `lowbox-priv` service when
+a sandbox starts. If it is missing or stopped, the plugin offers to install or
+start it, and Windows asks for administrator approval.
+
+Installing copies lowbox to `Program Files\lowbox`, because the service runs as
+SYSTEM and must not be replaceable by your own programs. The service only accepts
+the `lowboxd` in that folder, so the plugin offers to restart one running from
+elsewhere. That closes every open sandbox. After building a new version, update
+the programs there too.
+
+## Shell
+
+Git Bash cannot run in an AppContainer, because Windows loads its programs at
+random addresses. To give the agent a Unix shell, save `busybox64u.exe` from
+[busybox-w32](https://frippery.org/busybox/) as
+`%LOCALAPPDATA%\lowbox\bin\busybox.exe`. The plugin then uses it when `shell` is
+`auto` or `bash`. It has the usual tools built in, but no arrays or `{1..3}`.
+
+On the `restricted` tier, `auto` and `bash` use Git Bash.
+
+## Large folders
+
+Starting and stopping a sandbox changes the permissions of every file in the
+workspace, several times for an MXC session. Start `omp` in one project, not in the
+folder that holds all of them. The broker refuses folders with more than
+`maxTreeEntries` files.
+
 ## Settings
 
 Set a value with `omp plugin config set omp-lowbox <key> <value>`, or in
@@ -116,13 +145,14 @@ Set a value with `omp plugin config set omp-lowbox <key> <value>`, or in
 | `networkMode` / `networkAllow` | `none` / empty | `filtered` needs `lowbox-priv` |
 | `desktop` | `private` | `inherit`, `private`, `none` |
 | `ownSession` | `false` | local host becomes `mxc-session`, with its own desktop, for GUI tools |
-| `shell` / `shellPath` | `auto` / empty | `auto` picks `cmd`, or Git Bash on the `restricted` tier |
+| `shell` / `shellPath` | `auto` / empty | `auto` picks `busybox`, else `cmd`; see [Shell](#shell) |
 | `approvalMode` | `prompt` | `deny`, or `external` (leave for `lowbox approve`) |
 | `approvalTimeoutMs` | `120000` | unanswered requests are denied |
+| `maxTreeEntries` | `200000` | refuse folders holding more files than this; `0` turns it off |
 | `keepHome` | `false` | keep the sandbox home on destroy |
 | `lowboxPipe` | empty | broker pipe override |
 | `autoSpawn` | `true` | start `lowboxd` when nothing listens on the pipe |
-| `lowboxdPath` | `%LOCALAPPDATA%\lowbox\bin\lowboxd.exe` | broker to start |
+| `lowboxdPath` | found | broker to start; default is `Program Files\lowbox`, then `%LOCALAPPDATA%\lowbox\bin` |
 | `pythonPath` | detected | `python.exe` for `sandbox_eval` |
 | `pythonPackages` | empty | package folder for `sandbox_eval` |
 | `allowHostTools` | empty | comma-separated host tools allowed while sandboxed |
@@ -133,8 +163,16 @@ guest paths.
 
 On the `local` host, `PATH` holds only Windows and the preset tools, so call other
 programs by full path. Registry keys without a rule are denied without asking.
-Commands may ask to list the folders above your project. "Deny for session"
-stops the question, though PowerShell needs access to resolve relative paths.
+Commands may ask to list the folders above your project. Denying is safe, and
+stops the question.
+
+`HOME` and `USERPROFILE` point to the sandbox's own folder. With the `git` preset
+git still reads your `.gitconfig` and `.gitattributes`, and with busybox it runs
+hooks and aliases through a copy of it, `sh\sh.exe` in the folder of `busybox.exe`.
+.NET runs without telemetry and without a shared build server, which it cannot use.
+
+Windows itself stops some commands in a sandbox: creating symbolic links,
+`tasklist`, `systeminfo`, PowerShell background jobs and `ping`.
 
 ## Approvals
 
@@ -143,8 +181,13 @@ folder, Deny and Deny for session. Parent folder applies to files, never to a
 protected root. When requests pile up, one summary offers to allow all for the
 session or deny them.
 
-Closing the prompt denies the request, and so does running without a UI. The
-prompt closes if the request is answered elsewhere.
+Allowing a folder for the session or always also covers everything below it. The
+exception is listing a folder above your project or another granted folder, which
+builds do constantly. Any answer except Allow once is then remembered until the
+sandbox closes, and allowing it shows only the names in that one folder.
+
+Closing the prompt denies the request, and so does leaving it unanswered or
+running without a UI. The prompt closes if the request is answered elsewhere.
 
 ## Other front ends
 

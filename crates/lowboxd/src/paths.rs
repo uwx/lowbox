@@ -298,6 +298,11 @@ fn normalize_root_suffix(mut p: String) -> String {
     p
 }
 
+/// Whether a normalized path is the root of a drive, such as `C:\`.
+pub fn is_drive_root(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
+}
+
 pub fn is_unc(path: &str) -> bool {
     path.starts_with(r"\\") && !path.starts_with(r"\\?\")
 }
@@ -630,6 +635,14 @@ mod tests {
         assert_eq!(b, r"\\server\share\dir\file.txt");
         assert!(is_unc(&b));
         assert_eq!(to_long_path(&b), r"\\?\UNC\server\share\dir\file.txt");
+    }
+
+    #[test]
+    fn drive_roots() {
+        assert!(is_drive_root(&normalize_nt_path(r"\??\W:\").unwrap()));
+        for path in [r"C:\Windows", r"\\server\share\", r"\\?\C:\", ""] {
+            assert!(!is_drive_root(path), "{path}");
+        }
     }
 
     #[test]

@@ -132,6 +132,10 @@ export function harness(
   createLowboxExtension({
     connect: async () => fake.client,
     spawnBroker: async () => {},
+    networkService: {
+      query: async () => ({ directory: "C:\\Program Files\\lowbox", running: true, brokers: [] }),
+      apply: async () => {},
+    },
     complete: async () => "",
     loadSettings: () => settings,
     env: { SystemRoot: "C:\\Windows", PATH: "" },

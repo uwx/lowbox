@@ -330,18 +330,36 @@ fn grant_standing_roots(
     journal_id: &str,
     policy: &Policy,
     workspace: &str,
-    sids: [&str; 2],
+    [user, container]: [&str; 2],
 ) {
+    use crate::sandbox::{containers_can_read, users_can_read};
+    // Node and others look at each folder on the way to their files. The session's
+    // user may do so below `W:\`, but not inside another user's profile.
+    for folder in policy.folders_above_granted() {
+        let mask = crate::acl::MASK_ATTRIBUTES;
+        if !crate::acl::already_allows(&folder, &["S-1-5-11", "S-1-5-32-545"], mask, false) {
+            if let Err(e) = broker.acl.apply_ace(journal_id, &folder, user, mask, false, false, None) {
+                tracing::warn!(path = %folder, error = %e, "session folder grant failed");
+            }
+        }
+    }
     let workspace = crate::paths::match_key(workspace);
-    for (patterns, mask) in [
-        (&policy.expanded_read, crate::acl::MASK_READ),
-        (&policy.expanded_write, crate::acl::MASK_WRITE),
+    let tier = policy.profile.sandbox.tier;
+    for (patterns, mask, read) in [
+        (&policy.expanded_read, crate::acl::MASK_READ, true),
+        (&policy.expanded_write, crate::acl::MASK_WRITE, false),
     ] {
         for (root, inherit) in crate::sandbox::standing_roots(patterns) {
             if crate::paths::match_key(&root) == workspace {
                 continue;
             }
-            for sid in sids {
+            for (sid, redundant) in [
+                (user, read && users_can_read(&root, inherit)),
+                (container, read && containers_can_read(tier, &root, inherit)),
+            ] {
+                if redundant {
+                    continue;
+                }
                 if let Err(e) = broker.acl.apply_ace(journal_id, &root, sid, mask, false, inherit, None) {
                     // Expected under %ProgramFiles%, which every package can already read.
                     tracing::warn!(path = %root, error = %e, "session root grant failed");
@@ -504,6 +522,7 @@ async fn create_remote_inner(
         hook_pipe: String::new(),
         hook_task: Mutex::new(None),
         frames: Default::default(),
+        refused_probes: Default::default(),
         grants,
         wfp_guard: Mutex::new(None),
         proxy_port: std::sync::atomic::AtomicU16::new(0),

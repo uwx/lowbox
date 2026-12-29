@@ -18,7 +18,7 @@ export interface ApprovalUiContext {
     select(
       title: string,
       options: Array<{ label: string; description?: string }>,
-      dialog?: { timeout?: number; signal?: AbortSignal },
+      dialog?: { signal?: AbortSignal },
     ): Promise<string | undefined>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
   };
@@ -118,18 +118,29 @@ export function createApprovalController(deps: ApprovalControllerOptions) {
     current = { id: event.request_id, abort };
     const choices = options(event);
     let choice: string | undefined;
+    // Not the dialog's own `timeout`: when that runs out, omp picks the highlighted
+    // option, so an unanswered request would be allowed. An abort picks nothing.
+    let expired = false;
+    const timer = setTimeout(
+      () => {
+        expired = true;
+        abort.abort();
+      },
+      Math.max(0, Date.parse(event.deadline) - Date.now()),
+    );
     try {
       choice = await ctx.ui.select(
         title(event),
         choices.map(({ label, description }) => ({ label, description })),
-        { timeout: Math.max(1000, Date.parse(event.deadline) - Date.now()), signal: abort.signal },
+        { signal: abort.signal },
       );
     } finally {
+      clearTimeout(timer);
       current = undefined;
     }
     // Resolved elsewhere (another approver, broker timeout, shutdown): nothing to answer.
-    if (abort.signal.aborted) return;
-    const picked = choices.find((option) => option.label === choice);
+    if (abort.signal.aborted && !expired) return;
+    const picked = expired ? undefined : choices.find((option) => option.label === choice);
     await respond(ctx, event.request_id, picked?.decision ?? "deny", picked?.widenTo);
   }
 

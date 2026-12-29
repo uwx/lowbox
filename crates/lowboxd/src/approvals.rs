@@ -345,7 +345,24 @@ pub fn resolve_approval(
     let mut effective_target: Option<String> = None;
     let mut outcome_error: Option<String> = None;
 
-    if matches!(decision, Decision::AllowSession | Decision::AllowAlways) {
+    // Tools list the folders above their project over and over to look up their
+    // own path. An answer covers that listing only, never the folder's contents,
+    // and holds for the session: a build would otherwise stall on every lookup.
+    let listing_above = pending.spec.kind == "file"
+        && !pending.spec.need_write
+        && !pending.summary
+        && widen_to.is_none()
+        && sandbox.as_ref().is_some_and(|sb| sb.policy.is_above_granted(&pending.spec.target));
+
+    if listing_above {
+        if let Some(sb) = &sandbox {
+            match decision {
+                Decision::AllowSession | Decision::AllowAlways => sb.grants.add_listing(&pending.spec.target_key),
+                Decision::Deny | Decision::DenySession => sb.grants.add_negative("file", &pending.spec.target_key),
+                Decision::AllowOnce => {}
+            }
+        }
+    } else if matches!(decision, Decision::AllowSession | Decision::AllowAlways) {
         if let Some(sb) = &sandbox {
             let spec = &pending.spec;
             let target_pattern: Result<String, String> = if spec.kind == "file" {

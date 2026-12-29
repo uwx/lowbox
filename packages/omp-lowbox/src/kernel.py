@@ -39,6 +39,37 @@ sys.stderr = sys.stdout
 os.environ.setdefault("NODE_OPTIONS", "--preserve-symlinks --preserve-symlinks-main")
 
 
+def _add_site_packages():
+    """What `site` does at startup, minus `.pth` folders outside this Python.
+
+    Those are editable installs of other projects. Merely looking for one the
+    sandbox cannot read raises an approval request, which stalls the start.
+    """
+    import site
+
+    inside = os.path.normcase(sys.prefix).rstrip("\\") + os.sep
+    folder = os.path.join(sys.prefix, "Lib", "site-packages")
+    if os.path.isdir(folder):
+        sys.path.append(folder)
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".pth"):
+                continue
+            with open(os.path.join(folder, name), encoding="utf-8-sig", errors="replace") as file:
+                lines = file.read().splitlines()
+            for line in lines:
+                try:
+                    if line.startswith(("import ", "import\t")):
+                        exec(line, {})
+                    elif line.strip() and not line.startswith("#"):
+                        path = os.path.normpath(os.path.join(folder, line.rstrip()))
+                        if os.path.normcase(path).startswith(inside) and os.path.isdir(path):
+                            sys.path.append(path)
+                except Exception:  # like `site`, one bad file must not stop Python
+                    break
+    site.setquit()
+    site.sethelper()
+
+
 def _send(message):
     sys.stdout.flush()
     sys.stderr.flush()
@@ -161,6 +192,7 @@ def run(source):
 
 
 def main():
+    _add_site_packages()
     for helper in (completion, judge, display, launch_browser):
         NAMESPACE[helper.__name__] = helper
     asyncio.set_event_loop(LOOP)

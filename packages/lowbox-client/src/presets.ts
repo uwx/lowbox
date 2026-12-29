@@ -9,6 +9,8 @@ const win = path.win32;
 
 export interface PresetResolution {
   readRoots: string[];
+  /** Settings that point the tools at their files in the user's own home. */
+  env: Record<string, string>;
   writeRoots: string[];
   /** A bash executable shipped with a resolved preset. */
   shellPath?: string;
@@ -80,7 +82,7 @@ export function installRoot(executable: string): string {
 const rule = (dir: string) => `${dir.replaceAll("\\", "/").replace(/\/+$/, "")}/**`;
 
 export function resolveToolPresets(names: string[], opts: PresetOptions): PresetResolution {
-  const result: PresetResolution = { readRoots: [], writeRoots: [], resolved: [] };
+  const result: PresetResolution = { readRoots: [], env: {}, writeRoots: [], resolved: [] };
   // Guests only see the mapped workspace; host paths mean nothing there.
   if (opts.host === "windows-sandbox" || opts.host === "windows-container") return result;
   const { env } = opts;
@@ -106,15 +108,20 @@ export function resolveToolPresets(names: string[], opts: PresetOptions): Preset
     if (name === "git") {
       const top = installRoot(executable);
       if (!protectedRootName(top, env)) root = top;
-      const config = join(lookupEnv(env, "USERPROFILE"), ".gitconfig");
-      if (config && isFile(config)) result.readRoots.push(config.replaceAll("\\", "/"));
+      const home = lookupEnv(env, "USERPROFILE");
+      const [config, attributes] = [join(home, ".gitconfig"), join(home, ".gitattributes")];
+      for (const file of [config, attributes]) if (file && isFile(file)) result.readRoots.push(file.replaceAll("\\", "/"));
+      if (config && isFile(config)) result.env.GIT_CONFIG_GLOBAL = config;
       result.shellPath = [win.join(root, "bin", "bash.exe"), win.join(root, "usr", "bin", "bash.exe")].find(isFile);
     }
     result.readRoots.push(rule(root));
     if (name === "cargo") {
       const rustup = join(lookupEnv(env, "USERPROFILE"), ".rustup");
       try {
-        if (rustup && statSync(rustup).isDirectory()) result.readRoots.push(rule(rustup));
+        if (rustup && statSync(rustup).isDirectory()) {
+          result.readRoots.push(rule(rustup));
+          result.env.RUSTUP_HOME = rustup;
+        }
       } catch {
         // no rustup installation
       }

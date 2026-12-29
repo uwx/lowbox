@@ -97,6 +97,9 @@ fn default_probe() -> ProbePolicy {
 fn default_unc() -> UncPolicy {
     UncPolicy::Deny
 }
+fn default_max_tree_entries() -> u64 {
+    200_000
+}
 fn default_network_mode() -> NetworkMode {
     NetworkMode::None
 }
@@ -245,6 +248,10 @@ pub struct FilesystemSection {
     pub probe: ProbePolicy,
     #[serde(default = "default_unc")]
     pub unc: UncPolicy,
+    /// Refuse roots holding more files and folders than this in total, since
+    /// granting one rewrites the ACL of everything below it. 0 means no limit.
+    #[serde(default = "default_max_tree_entries")]
+    pub max_tree_entries: u64,
 }
 
 impl Default for FilesystemSection {
@@ -256,6 +263,7 @@ impl Default for FilesystemSection {
             on_denied: default_on_denied(),
             probe: default_probe(),
             unc: default_unc(),
+            max_tree_entries: default_max_tree_entries(),
         }
     }
 }
@@ -804,6 +812,30 @@ impl Policy {
             .iter()
             .find(|r| r.matcher.is_match(&hp))
             .map(|r| r.source.clone())
+    }
+
+    /// Whether `folder` lies above the workspace or a folder the profile grants.
+    /// Programs list those to look up the case or existence of their own path.
+    pub fn is_above_granted(&self, folder: &str) -> bool {
+        let key = format!("{}\\", paths::match_key(folder).trim_end_matches('\\'));
+        self.expanded_read
+            .iter()
+            .chain(&self.expanded_write)
+            .filter_map(|pattern| paths::static_root(pattern))
+            .any(|root| paths::match_key(&root).trim_end_matches('\\').starts_with(&key))
+    }
+
+    /// Every folder for which `is_above_granted` holds, without the drive roots.
+    pub fn folders_above_granted(&self) -> std::collections::BTreeSet<String> {
+        self.expanded_read
+            .iter()
+            .chain(&self.expanded_write)
+            .filter_map(|pattern| paths::static_root(pattern))
+            .flat_map(|root| {
+                let above = std::path::Path::new(&root).ancestors().skip(1);
+                above.filter(|p| p.parent().is_some()).map(|p| p.display().to_string()).collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// First matching inject rule for an image/args pair. Default is Hook.

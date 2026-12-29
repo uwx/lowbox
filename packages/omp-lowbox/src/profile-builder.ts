@@ -1,3 +1,4 @@
+import { copyFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import {
   buildProfile,
@@ -29,6 +30,8 @@ export interface ShellSpec {
   kind: "cmd" | "powershell" | "bash";
   executable: string;
   args: string[];
+  /** `bash` is busybox's shell, which lacks some of its features. */
+  busybox?: boolean;
 }
 
 export interface BuildContext {
@@ -96,6 +99,40 @@ function findBash(env: NodeJS.ProcessEnv, preferred: string | undefined): string
   return candidates.find(isFile);
 }
 
+const isBusybox = (executable: string) => /^busybox[^\\]*\.exe$/i.test(win.basename(executable));
+
+/** busybox-w32 needs no MSYS, so it runs in every tier. Looked for beside lowbox first. */
+function findBusybox(env: NodeJS.ProcessEnv): string | undefined {
+  const local = lookupEnv(env, "LOCALAPPDATA");
+  const dirs = [...(local ? [win.join(local, "lowbox", "bin")] : []), ...pathDirectories(env)];
+  const names = ["busybox.exe", "busybox64u.exe", "busybox64.exe"];
+  return dirs.flatMap((dir) => names.map((name) => win.join(dir, name))).find(isFile);
+}
+
+/**
+ * git runs hooks, aliases and local clones through the `sh` on its PATH, and its
+ * own is MSYS. busybox acts as `sh` when that is its name.
+ */
+function busyboxAsSh(busybox: string): string | undefined {
+  const sh = win.join(win.dirname(busybox), "sh", "sh.exe");
+  if (isFile(sh)) return sh;
+  try {
+    mkdirSync(win.dirname(sh), { recursive: true });
+    copyFileSync(busybox, sh);
+    return sh;
+  } catch {
+    return undefined; // busybox sits in a folder this user cannot write
+  }
+}
+
+/** MSYS2 and Cygwin programs load one of these from their own folder, or Git's from `usr\\bin`. */
+function usesMsys(executable: string): boolean {
+  const dir = win.dirname(executable);
+  return [dir, win.join(dir, "..", "usr", "bin")].some((folder) =>
+    ["msys-2.0.dll", "cygwin1.dll"].some((dll) => isFile(win.join(folder, dll))),
+  );
+}
+
 function resolveShell(
   setting: ShellSetting,
   explicit: string,
@@ -105,11 +142,10 @@ function resolveShell(
   presetBash: string | undefined,
 ): ShellSpec {
   const local = host === "local" || host === "mxc-session";
-  const spec = (kind: ShellSpec["kind"], executable: string): ShellSpec => ({
-    kind,
-    executable,
-    args: SHELL_ARGS[kind],
-  });
+  const spec = (kind: ShellSpec["kind"], executable: string): ShellSpec =>
+    kind === "bash" && isBusybox(executable)
+      ? { kind, executable, args: ["sh", ...SHELL_ARGS.bash], busybox: true }
+      : { kind, executable, args: SHELL_ARGS[kind] };
   if (explicit) {
     const base = win.basename(explicit).toLowerCase();
     const kind =
@@ -126,13 +162,18 @@ function resolveShell(
   if (setting === "powershell") {
     return spec("powershell", win.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
   }
-  // Git Bash (msys) cannot create its shared objects inside an AppContainer.
-  if (setting === "bash" || (setting === "auto" && tier === "restricted")) {
-    const bash = local ? findBash(env, presetBash) : undefined;
+  if (setting === "bash" || setting === "auto") {
+    // Git Bash cannot run in an AppContainer; see `usesMsys`.
+    const bash = !local ? undefined : tier === "restricted" ? findBash(env, presetBash) : findBusybox(env);
     if (bash) return spec("bash", bash);
     if (setting === "bash") {
       throw new LowboxError(
-        local ? "shell is bash but no bash.exe was found; set shellPath" : "set shellPath to the guest bash.exe",
+        !local
+          ? "set shellPath to the guest bash.exe"
+          : tier === "restricted"
+            ? "shell is bash but no bash.exe was found; set shellPath"
+            : `Git Bash cannot run in the ${tier} tier. Put busybox64u.exe from https://frippery.org/busybox/ in ` +
+              "%LOCALAPPDATA%\\lowbox\\bin as busybox.exe, or use shell auto, cmd or powershell",
       );
     }
   }
@@ -174,10 +215,18 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
     ctx.env,
     presets.shellPath,
   );
+  // They need fixed load addresses to fork, and Windows randomizes them in AppContainers.
+  if (tier !== "restricted" && usesMsys(shell.executable)) {
+    throw new LowboxError(
+      `${shell.executable} cannot run in the ${tier} tier: Windows does not let MSYS or Cygwin programs work there. ` +
+        "Use busybox, or shell auto, cmd or powershell",
+    );
+  }
   const read = [...presets.readRoots, ...settings.readRoots, ...(spec.read ?? [])];
   const local = host === "local" || host === "mxc-session";
   if (shell.kind === "bash" && local) {
-    read.push(`${installRoot(shell.executable).replaceAll("\\", "/")}/**`);
+    const root = shell.busybox ? shell.executable : `${installRoot(shell.executable)}/**`;
+    read.push(root.replaceAll("\\", "/"));
   }
   let python = settings.pythonPath || presets.resolved.find((preset) => preset.name === "python")?.executable;
   let unreadablePython: string | undefined;
@@ -191,6 +240,19 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
   const executables = presets.resolved.map((preset) => preset.executable);
   if (python && local) executables.push(python);
   if (local) executables.push(shell.executable);
+  const git = presets.resolved.find((preset) => preset.name === "git");
+  const gitEnv: Record<string, string> = {};
+  if (git && shell.busybox) {
+    // git puts its own MSYS programs first on PATH, unless it is started directly
+    // and `MSYSTEM` says that this was done already.
+    const direct = win.join(git.root, "mingw64", "bin", "git.exe");
+    const sh = isFile(direct) ? busyboxAsSh(shell.executable) : undefined;
+    if (sh) {
+      gitEnv.MSYSTEM = "MINGW64";
+      executables.unshift(sh, direct);
+      read.push(sh.replaceAll("\\", "/"));
+    }
+  }
   // `private` is the built-in default, so it must not override a session host's own desktop.
   const desktop = spec.desktop ?? (isOwnSessionHost(host) && settings.desktop === "private" ? undefined : settings.desktop);
   const profile = buildProfile(
@@ -214,6 +276,20 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
             inherit: ["SystemRoot", "PATHEXT", "ComSpec", "ProgramFiles", "ProgramFiles(x86)"],
             set: {
               PATH: sandboxPath(ctx.env, executables),
+              // The user's own home is closed, so programs keep their settings here.
+              HOME: "${SANDBOX_HOME}",
+              USERPROFILE: "${SANDBOX_HOME}",
+              // Each sandbox is a first run; skip the welcome text and the HTTPS certificate.
+              // Telemetry reads a closed registry key, and `dotnet` crashes when that fails.
+              DOTNET_NOLOGO: "1",
+              DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+              DOTNET_GENERATE_ASPNET_CERTIFICATE: "false",
+              // Builds cannot reach a shared MSBuild server and wait for it, and idle
+              // build processes keep folders of the project in use.
+              DOTNET_CLI_USE_MSBUILD_SERVER: "false",
+              MSBUILDDISABLENODEREUSE: "1",
+              ...presets.env,
+              ...gitEnv,
               ...(settings.pythonPackages ? { PYTHONPATH: settings.pythonPackages } : {}),
             },
           }
@@ -226,6 +302,7 @@ function build(spec: Required<Pick<Spec, "name">> & Spec, settings: Settings, ct
       ownSession,
       process: spec.timeoutMs !== undefined ? { default_timeout_ms: spec.timeoutMs } : undefined,
       approvalTimeoutMs: spec.approvalTimeoutMs ?? settings.approvalTimeoutMs,
+      maxTreeEntries: settings.maxTreeEntries,
     },
     ctx.env,
   );

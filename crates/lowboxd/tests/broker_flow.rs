@@ -414,6 +414,51 @@ desktop = "inherit"
     env.shutdown().await;
 }
 
+/// Builds look up every folder above the project many times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_about_a_folder_above_the_workspace_holds_and_covers_only_its_listing() {
+    let env = Env::new("above", &["approve"]).await;
+    let created = env.create("approval_timeout_ms = 300").await;
+    let sb = env.broker.sandbox(&created.sandbox_id).unwrap();
+    let parent = env.workspace.parent().unwrap().to_string_lossy().to_string();
+    let root = parent[..3].to_string();
+    let spec = |target: &str| ApprovalSpec {
+        sandbox_id: created.sandbox_id.clone(),
+        exec_id: None,
+        pid: 1234,
+        image: "dotnet.exe".into(),
+        kind: "file".into(),
+        target: target.to_string(),
+        target_key: paths::match_key(target),
+        access: "read".into(),
+        need_write: false,
+    };
+
+    // Unanswered once: denied, and not asked (or waited for) again.
+    let first = approvals::request_approval(&env.broker, &sb, spec(&root)).await;
+    assert_eq!((first.decision, first.reason.as_str()), (Decision::Deny, "timeout"));
+    let started = std::time::Instant::now();
+    let again = approvals::request_approval(&env.broker, &sb, spec(&root)).await;
+    assert_eq!(again.decision, Decision::Deny);
+    assert!(started.elapsed() < Duration::from_millis(200));
+
+    // Allowed: the folder can be listed, its other contents are still closed.
+    let mut rx = env.client.subscribe();
+    let (broker, sandbox, request) = (env.broker.clone(), sb.clone(), spec(&parent));
+    let waiting = tokio::spawn(async move { approvals::request_approval(&broker, &sandbox, request).await });
+    let event = loop {
+        let n = rx.recv().await.unwrap();
+        if n.method == N_APPROVAL_REQUEST {
+            break serde_json::from_value::<ApprovalRequestEvent>(n.params).unwrap();
+        }
+    };
+    approvals::resolve_approval(&env.broker, &event.request_id, Decision::AllowSession, None, "test", None).unwrap();
+    assert_eq!(waiting.await.unwrap().decision, Decision::AllowSession);
+    assert!(sb.grants.may_list(&paths::match_key(&parent)));
+    assert!(sb.grants.match_file(&format!(r"{parent}\other-project\secret.txt"), false).is_none());
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approvals_coalesce_summary_widen_denysession_timeout() {
     let env = Env::new("approvals", &["approve"]).await;
@@ -736,6 +781,66 @@ desktop = "inherit"
     env.shutdown().await;
 }
 
+/// cmd reads the volume behind a path before `dir` and `del`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cmd_dir_and_del_work_without_reading_the_drive_root() {
+    let env = Env::new("volume", &["approve"]).await;
+    let hook_dll = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/lowbox_hook.dll");
+    if !hook_dll.is_file() {
+        eprintln!("skipping volume test: {} not built", hook_dll.display());
+        env.shutdown().await;
+        return;
+    }
+    let policy = env.inline_profile("").replace("mode = \"skip\"", "mode = \"hook\"");
+    let created = env
+        .client
+        .sandbox_create(SandboxCreateParams {
+            profile: None,
+            policy: Some(policy),
+            workspace: Some(env.workspace_s()),
+            name: None,
+            host: None,
+        })
+        .await
+        .unwrap();
+    std::fs::write(env.workspace.join("keep.txt"), b"k").unwrap();
+    std::fs::write(env.workspace.join("gone.txt"), b"g").unwrap();
+    let mut rx = env.client.subscribe();
+    for (command, works) in [("del gone.txt & dir", true), (r"dir C:\", false)] {
+        let started = env
+            .client
+            .exec_start(ExecStartParams {
+                sandbox_id: created.sandbox_id.clone(),
+                argv: Some(vec!["cmd".into(), "/c".into(), command.into()]),
+                cwd: Some(env.workspace_s()),
+                stdin: Some("null".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (out, err, exit) =
+            collect_until_exit(&env.client, &mut rx, &started.exec_id, Some(Decision::Deny), |_| {}).await;
+        let text = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+        assert_eq!(exit.code == 0, works, "{command}: {text}");
+        assert_eq!(text.contains("keep.txt"), works, "{command}: {text}");
+        assert!(!text.contains("Windows"), "{command}: {text}");
+    }
+    assert!(!env.workspace.join("gone.txt").exists());
+
+    // `mkdir -p` starts at the drive: it must hear that this exists, not wait
+    // for someone to allow creating it.
+    let mut requests = env.client.subscribe();
+    let root = env.workspace_s()[..3].to_string();
+    let (_, _, exit) =
+        exec_simple(&env, &created.sandbox_id, vec!["cmd".into(), "/c".into(), "mkdir".into(), root]).await;
+    assert_ne!(exit.code, 0);
+    while let Ok(n) = requests.try_recv() {
+        if n.method == N_APPROVAL_REQUEST {
+            assert_ne!(n.params["access"], "write", "{}", n.params);
+        }
+    }
+    env.shutdown().await;
+}
 
 // ---------------------------------------------------------------------------
 // Additional end-to-end coverage: observer read-only, keep_home, desktop=none,
@@ -1662,6 +1767,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1783,17 +1889,15 @@ fn mxc(args: &[String]) {
             println!("{{\"result\":{{}}}}");
         }
         "exec" => {
-            let Some(pos) = args.iter().position(|a| a == "--") else {
-                eprintln!("fake mxc exec: missing --");
+            let text = fs::read_to_string(&cfg).unwrap();
+            let Some(line) = json_string(&text, "commandLine") else {
+                eprintln!("fake mxc exec: missing process.commandLine");
                 std::process::exit(2);
             };
-            let cmd = &args[pos + 1..];
-            if cmd.is_empty() {
-                eprintln!("fake mxc exec: empty command");
-                std::process::exit(2);
-            }
-            let st = Command::new(&cmd[0])
-                .args(&cmd[1..])
+            // Like the real executor, so the caller's quoting is exercised.
+            let st = Command::new("cmd.exe")
+                .raw_arg("/c")
+                .raw_arg(&line)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -1804,6 +1908,19 @@ fn mxc(args: &[String]) {
         other => {
             eprintln!("fake mxc: unknown operation {other}");
             std::process::exit(2);
+        }
+    }
+}
+
+fn json_string(text: &str, key: &str) -> Option<String> {
+    let rest = text.split_once(&format!("\"{key}\":"))?.1.trim_start();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => out.push(chars.next()?),
+            c => out.push(c),
         }
     }
 }

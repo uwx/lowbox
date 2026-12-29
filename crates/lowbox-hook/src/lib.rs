@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use lowbox_proto::hook::{self, Header, Reply, RequestMeta};
 
 mod capture;
+mod lookup;
 mod pipes;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -88,6 +89,18 @@ type NtOpenFileFn = unsafe extern "system" fn(
     u32,
 ) -> i32;
 
+type NtQueryAttributesFn = unsafe extern "system" fn(*mut ObjectAttributes, *mut c_void) -> i32;
+
+extern "system" {
+    fn NtQueryInformationFile(
+        file: HANDLE,
+        status: *mut IoStatusBlock,
+        information: *mut c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
+}
+
 type NtCreateKeyFn = unsafe extern "system" fn(
     *mut HANDLE,
     u32,
@@ -109,6 +122,8 @@ type NtQueryKeyFn =
 
 static ORIG_NT_CREATE_FILE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_NT_OPEN_FILE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_NT_QUERY_ATTRIBUTES: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_NT_QUERY_FULL_ATTRIBUTES: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_NT_CREATE_USER_PROCESS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_NT_CREATE_KEY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_NT_OPEN_KEY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -283,6 +298,24 @@ unsafe fn init() {
     let hook_open: *mut c_void = hook_nt_open_file as *const () as *mut c_void;
     detours_sys::DetourAttach(ORIG_NT_CREATE_FILE.as_ptr(), hook_create);
     detours_sys::DetourAttach(ORIG_NT_OPEN_FILE.as_ptr(), hook_open);
+    lookup::attach(ntdll);
+    for (original, symbol, hook) in [
+        (
+            &ORIG_NT_QUERY_ATTRIBUTES,
+            b"NtQueryAttributesFile\0".as_slice(),
+            hook_nt_query_attributes as *const () as *mut c_void,
+        ),
+        (
+            &ORIG_NT_QUERY_FULL_ATTRIBUTES,
+            b"NtQueryFullAttributesFile\0".as_slice(),
+            hook_nt_query_full_attributes as *const () as *mut c_void,
+        ),
+    ] {
+        if let Some(target) = GetProcAddress(ntdll, symbol.as_ptr()) {
+            original.store(target as *const () as *mut c_void, Ordering::SeqCst);
+            detours_sys::DetourAttach(original.as_ptr(), hook);
+        }
+    }
     if !ORIG_NT_CREATE_USER_PROCESS.load(Ordering::SeqCst).is_null() {
         let hook_child: *mut c_void = hook_nt_create_user_process as *const () as *mut c_void;
         detours_sys::DetourAttach(ORIG_NT_CREATE_USER_PROCESS.as_ptr(), hook_child);
@@ -518,6 +551,55 @@ unsafe extern "system" fn hook_nt_open_file(
         ),
         Escalation::Deny(st) => st,
     }
+}
+
+/// `GetFileAttributes`, and through it most `stat` calls, asks by name without
+/// opening the file. When that is refused, the broker is asked for a handle that
+/// only reads attributes, as for any other probe.
+unsafe fn query_attributes(
+    original: &AtomicPtr<c_void>,
+    class: u32,
+    length: u32,
+    object_attributes: *mut ObjectAttributes,
+    information: *mut c_void,
+) -> i32 {
+    let orig = std::mem::transmute::<*const c_void, NtQueryAttributesFn>(
+        original.load(Ordering::SeqCst) as *const c_void,
+    );
+    let status = orig(object_attributes, information);
+    if status != STATUS_ACCESS_DENIED || object_attributes.is_null() || information.is_null() {
+        return status;
+    }
+    const SHARE_ALL: u32 = 7;
+    match escalate(FILE_READ_ATTRIBUTES | SYNCHRONIZE, object_attributes, SHARE_ALL, FILE_OPEN, 0) {
+        Escalation::Handle(h) => {
+            let mut io = IoStatusBlock {
+                anonymous: IoStatusBlockUnion { pointer: null_mut() },
+                information: 0,
+            };
+            let status = NtQueryInformationFile(h as HANDLE, &mut io, information, length, class);
+            CloseHandle(h as HANDLE);
+            status
+        }
+        Escalation::Retry => orig(object_attributes, information),
+        Escalation::Deny(status) => status,
+    }
+}
+
+unsafe extern "system" fn hook_nt_query_attributes(
+    object_attributes: *mut ObjectAttributes,
+    information: *mut c_void,
+) -> i32 {
+    // FileBasicInformation, FILE_BASIC_INFORMATION
+    query_attributes(&ORIG_NT_QUERY_ATTRIBUTES, 4, 40, object_attributes, information)
+}
+
+unsafe extern "system" fn hook_nt_query_full_attributes(
+    object_attributes: *mut ObjectAttributes,
+    information: *mut c_void,
+) -> i32 {
+    // FileNetworkOpenInformation, FILE_NETWORK_OPEN_INFORMATION
+    query_attributes(&ORIG_NT_QUERY_FULL_ATTRIBUTES, 34, 56, object_attributes, information)
 }
 
 enum Escalation {
@@ -858,6 +940,29 @@ unsafe fn escalate(
     create_disposition: u32,
     create_options: u32,
 ) -> Escalation {
+    let lookup = create_disposition == FILE_OPEN && lookup::only_lists(desired_access, create_options);
+    let result = escalate_with(
+        desired_access,
+        object_attributes,
+        share_access,
+        create_disposition,
+        create_options,
+        if lookup { hook::FLAG_LOOKUP } else { 0 },
+    );
+    if let (true, Escalation::Handle(folder)) = (lookup, &result) {
+        lookup::opened(*folder as HANDLE);
+    }
+    result
+}
+
+unsafe fn escalate_with(
+    desired_access: u32,
+    object_attributes: *mut ObjectAttributes,
+    share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    flags: u32,
+) -> Escalation {
     let _guard = match enter_hook() {
         Some(g) => g,
         None => return Escalation::Deny(STATUS_ACCESS_DENIED),
@@ -878,7 +983,7 @@ unsafe fn escalate(
         share_access,
         disposition: create_disposition,
         options: create_options,
-        flags: if probe { hook::FLAG_PROBE } else { 0 },
+        flags: flags | if probe { hook::FLAG_PROBE } else { 0 },
     };
     let reply = with_frame(|frame_cell| {
         let mut frame = frame_cell.borrow_mut();
@@ -1133,14 +1238,6 @@ fn wildcard_segment(pat: &str, text: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Child process injection (NtCreateUserProcess)
 
-extern "system" {
-    fn DetourUpdateProcessWithDll(
-        h_process: HANDLE,
-        rlp_dlls: *mut *const i8,
-        n_dlls: u32,
-    ) -> i32;
-}
-
 type NtCreateUserProcessFn = unsafe extern "system" fn(
     *mut HANDLE,
     *mut HANDLE,
@@ -1299,20 +1396,18 @@ unsafe fn inject_child(child: HANDLE, image: &[u16]) {
             Data3: g.2,
             Data4: g.3,
         };
-        if detours_sys::DetourCopyPayloadToProcess(
+        let Some(dll) = DLL_PATH.get() else {
+            return false;
+        };
+        if lowbox_inject::attach_dll(h, dll).is_err() {
+            return false;
+        }
+        detours_sys::DetourCopyPayloadToProcess(
             h,
             &guid,
             payload.as_ptr() as *mut c_void,
             (payload.len() * 2) as u32,
-        ) == 0
-        {
-            return false;
-        }
-        let Some(dll) = DLL_PATH.get() else {
-            return false;
-        };
-        let mut dlls: [*const i8; 1] = [dll.as_ptr()];
-        DetourUpdateProcessWithDll(h, dlls.as_mut_ptr(), 1) != 0
+        ) != 0
     })();
     if !result {
         let image_str = String::from_utf16_lossy(image);

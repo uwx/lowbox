@@ -49,8 +49,8 @@ such as `C:\Program Files\lowbox`, and run this there as administrator:
 ```
 
 Do not install the service from `%LOCALAPPDATA%`: any program running as you
-could replace it and gain SYSTEM rights. If you use the plugin, set
-`lowboxdPath` to the new `lowboxd.exe`.
+could replace it and gain SYSTEM rights. The service only accepts the `lowboxd`
+in its own folder. The plugin offers to do this setup when it needs the service.
 
 `.\lowbox-setup.exe uninstall` removes the service and the folder permissions.
 

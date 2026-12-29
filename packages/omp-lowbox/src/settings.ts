@@ -42,6 +42,7 @@ export interface Settings {
   shellPath: string;
   approvalMode: ApprovalMode;
   approvalTimeoutMs: number;
+  maxTreeEntries: number;
   keepHome: boolean;
   lowboxPipe: string;
   autoSpawn: boolean;
@@ -70,6 +71,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   shellPath: "",
   approvalMode: "prompt",
   approvalTimeoutMs: 120_000,
+  maxTreeEntries: 200_000,
   keepHome: false,
   lowboxPipe: "",
   autoSpawn: true,
@@ -107,6 +109,7 @@ export function parseSettings(raw: Record<string, unknown>): Settings {
   const names = /[,;\r\n]+/;
   const roots = /[;\r\n]+/;
   const timeout = Number(raw.approvalTimeoutMs ?? Number.NaN);
+  const maxEntries = Number(raw.maxTreeEntries ?? Number.NaN);
   return {
     autoStart: bool("autoStart"),
     host: pick("host", HOST_KINDS),
@@ -129,6 +132,7 @@ export function parseSettings(raw: Record<string, unknown>): Settings {
       Number.isFinite(timeout) && timeout > 0
         ? Math.min(3_600_000, Math.max(1000, Math.round(timeout)))
         : d.approvalTimeoutMs,
+    maxTreeEntries: Number.isSafeInteger(maxEntries) && maxEntries >= 0 ? maxEntries : d.maxTreeEntries,
     keepHome: bool("keepHome"),
     lowboxPipe: text("lowboxPipe"),
     autoSpawn: bool("autoSpawn"),

@@ -55,3 +55,6 @@ These apply to Windows Sandbox and containers:
 
 `LOWBOX_HOST_OP_TIMEOUT_MS` (default 120000) and
 `LOWBOX_HOST_BOOT_TIMEOUT_MS` (default 180000) limit how long a host may take.
+When host setup fails, its request files and the executor's log stay in
+`hosts/<host id>/` under the broker data directory. For MXC sessions that log
+is `provision.log`, `start.log` and so on.

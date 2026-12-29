@@ -13,6 +13,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -355,37 +356,83 @@ pub async fn provision_host(
             .await
         }
     };
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&config_dir);
-    }
+    // On failure the config dir is kept: it holds the executor's log and request
+    // files, the only record of why host setup failed. On success it lives as
+    // long as the host and is removed by `ProvisionedHost::shutdown`.
     result
 }
 
 // ---------------------------------------------------------------------------
 // MXC isolation session
 
+/// Runs a host tool with its output in files rather than pipes: a child it
+/// starts can hold a pipe open forever, and on timeout the partial output says
+/// how far it got.
 async fn run_tool(
     exe: &Path,
     args: &[OsString],
     timeout: Duration,
     what: &str,
 ) -> Result<(bool, String, String), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stem = std::env::temp_dir().join(format!("lowbox-host-{}-{id}", std::process::id()));
+    let out_path = stem.with_extension("out");
+    let err_path = stem.with_extension("err");
+    let out_file = std::fs::File::create(&out_path)
+        .map_err(|e| format!("{what}: create {}: {e}", out_path.display()))?;
+    let err_file = std::fs::File::create(&err_path)
+        .map_err(|e| format!("{what}: create {}: {e}", err_path.display()))?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
         .kill_on_drop(true);
-    let out = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(format!("{what}: spawn {}: {e}", exe.display())),
-        Err(_) => return Err(format!("{what}: timed out after {} ms", timeout.as_millis())),
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{what}: spawn {}: {e}", exe.display()))?;
+    let pid = child.id();
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(e)) => {
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            return Err(format!("{what}: wait {}: {e}", exe.display()));
+        }
+        Err(_) => None,
     };
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    ))
+    if status.is_none() {
+        if let Some(pid) = pid {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    let Some(status) = status else {
+        let partial = format!(
+            "stdout={:?} stderr={:?}",
+            truncate(&stdout),
+            truncate(&stderr)
+        );
+        return Err(format!(
+            "{what}: timed out after {} ms ({partial})",
+            timeout.as_millis()
+        ));
+    };
+    Ok((status.success(), stdout, stderr))
 }
 
 fn parse_envelope(stdout: &str, stderr: &str, ok: bool, what: &str) -> Result<Value, String> {
@@ -446,18 +493,29 @@ async fn mxc_operation(
         serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
+    let log_path = config_dir.join(format!("{operation}.log"));
     let mut args: Vec<OsString> = vec![
         "--operation".into(),
         operation.into(),
         "--config".into(),
         cfg_path.into_os_string(),
+        "--log-file".into(),
+        log_path.clone().into_os_string(),
     ];
     if let Some(id) = container_id {
         args.push("--container-id".into());
         args.push(id.into());
     }
     let (ok, stdout, stderr) =
-        run_tool(exe, &args, timeout, &format!("mxc {operation}")).await?;
+        run_tool(exe, &args, timeout, &format!("mxc {operation}"))
+            .await
+            .map_err(|e| {
+                if log_path.exists() {
+                    format!("{e} (log: {})", log_path.display())
+                } else {
+                    e
+                }
+            })?;
     parse_envelope(&stdout, &stderr, ok, &format!("mxc {operation}"))
 }
 
@@ -623,9 +681,16 @@ async fn provision_mxc(
         return Err((err::INTERNAL_ERROR, format!("host mxc-session start: {e}")));
     }
 
+    // Runs as a `cmd /c` line. cmd drops the outermost pair of quotes and keeps
+    // the ones inside; arguments after `--` would arrive without usable quotes.
+    let command_line = format!(
+        "\"\"{}\" --inner --data-dir \"{inner_data_guest}\" --hook-dll \"{}\"\"",
+        lowboxd_exe.display(),
+        hook_dll.display()
+    );
     let exec_cfg = serde_json::json!({
         "version": "0.9.0-alpha",
-        "process": { "timeout": 0 }
+        "process": { "timeout": 0, "commandLine": command_line }
     });
     let exec_cfg_path = config_dir.join("exec.json");
     if let Err(e) = std::fs::write(
@@ -643,13 +708,6 @@ async fn provision_mxc(
         .arg(&sandbox_id)
         .arg("--config")
         .arg(&exec_cfg_path)
-        .arg("--")
-        .arg(lowboxd_exe)
-        .arg("--inner")
-        .arg("--data-dir")
-        .arg(&inner_data_guest)
-        .arg("--hook-dll")
-        .arg(hook_dll)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1348,5 +1406,42 @@ async fn provision_wsb(
                 ),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_is_returned_from_files() {
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let args = os_args(&["/c", "echo out-text & echo err-text 1>&2"]);
+        let (ok, out, err) = run_tool(cmd, &args, Duration::from_secs(10), "test")
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(out.contains("out-text"), "{out:?}");
+        assert!(err.contains("err-text"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_tool_is_killed_and_reports_partial_output() {
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let args = os_args(&[
+            "/c",
+            "echo partial-out & echo partial-err 1>&2 & ping -n 30 127.0.0.1 >nul",
+        ]);
+        let started = std::time::Instant::now();
+        let err = run_tool(cmd, &args, Duration::from_millis(700), "test")
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out after 700 ms"), "{err}");
+        assert!(err.contains("partial-out"), "{err}");
+        assert!(err.contains("partial-err"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "the process tree was not killed promptly"
+        );
     }
 }

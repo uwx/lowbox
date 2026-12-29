@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+lowbox-inject.workspace = true
 lowbox-proto.workspace = true
 windows-sys.workspace = true
 detours-sys.workspace = true
