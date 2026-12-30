@@ -43,6 +43,9 @@ file opens, registry opens and child process creation.
 - Looking up one name in a folder above the project, as `cmd`, `xcopy` and .NET
   do to resolve their own path, is answered from that file's attributes. The
   handle they get cannot list the folder; listing it needs approval.
+- For MXC sessions, the temporary account's access to the workspace and other
+  roots stays while the session is idle for reuse, and is removed when the
+  session is shut down.
 - An AppContainer may only create named pipes under `LOCAL\`. A refused pipe
   name is created there, and the same process opens it there. Without this,
   Node programs hang when they capture a child's output.

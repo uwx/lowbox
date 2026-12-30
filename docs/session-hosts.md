@@ -25,6 +25,13 @@ agent account access to the workspace, and to other files you approve, and
 removes that access when the sandbox is destroyed. `HKCU` inside the session is
 the agent account's registry, not yours.
 
+A destroyed MXC sandbox leaves its session and temporary agent account alive
+for the next sandbox on the same workspace, so files created by that account
+stay accessible and the next sandbox starts in well under a second instead of
+provisioning again. Up to two idle sessions are kept; the broker shuts them down
+when it exits or when a third is needed. With `keep_home`, the sandbox home is
+kept and restored in the next sandbox with the same name.
+
 ## Windows Sandbox
 
 Needs Windows Pro or Enterprise with Hyper-V, and `wsb.exe` (set `LOWBOX_WSB` to

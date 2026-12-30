@@ -37,4 +37,6 @@ You can change grants only on sandboxes that your own connection created, so a
 separate `lowbox` call cannot change them. Observers can read but not change.
 
 `lowbox sandbox destroy <id> --keep-home` copies the sandbox home to
-`<data_dir>\kept_homes\<id>\AC` before removing the sandbox.
+`<data_dir>\kept_homes\<id>\AC` before removing the sandbox. MXC sessions keep
+the home in the session instead, and restore it in the next sandbox with the
+same name.

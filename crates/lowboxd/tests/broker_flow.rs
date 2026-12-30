@@ -152,6 +152,7 @@ mode = "skip"
                 })
                 .await;
         }
+        broker.shutdown().await;
         server_task.abort();
         let _ = server_task.await;
         drop(client);
@@ -2620,14 +2621,13 @@ async fn mxc_session_host_relay_lifecycle_and_always_persistence() {
         .await
         .unwrap();
     let ops = std::fs::read_to_string(&ops_log).unwrap_or_default();
-    assert!(ops.lines().any(|l| l == "stop"), "ops log missing stop: {ops:?}");
     assert!(
-        ops.lines().any(|l| l == "deprovision"),
-        "ops log missing deprovision: {ops:?}"
+        !ops.lines().any(|l| l == "stop" || l == "deprovision"),
+        "the MXC session should stay alive for reuse: {ops:?}"
     );
 
-    // A new MXC sandbox for the same profile must replay the persisted always
-    // grant into the new inner broker.
+    // A new MXC sandbox on the same workspace reuses the session and its user,
+    // and replays the persisted always grant into the inner broker.
     let created2 = env
         .client
         .sandbox_create(SandboxCreateParams {
@@ -2640,6 +2640,12 @@ async fn mxc_session_host_relay_lifecycle_and_always_persistence() {
         .await
         .unwrap();
     assert_ne!(created2.sandbox_id, sb);
+    let ops = std::fs::read_to_string(&ops_log).unwrap_or_default();
+    assert_eq!(
+        ops.lines().filter(|l| *l == "provision").count(),
+        1,
+        "second sandbox should reuse the provisioned session: {ops:?}"
+    );
     let gl2 = env.client.grant_list(&created2.sandbox_id).await.unwrap();
     assert!(
         gl2.always
@@ -2655,12 +2661,11 @@ async fn mxc_session_host_relay_lifecycle_and_always_persistence() {
         })
         .await
         .unwrap();
+    env.shutdown().await;
     let ops = std::fs::read_to_string(&ops_log).unwrap_or_default();
     assert!(
-        ops.lines().filter(|l| *l == "deprovision").count() >= 2,
-        "expected two deprovision calls: {ops:?}"
+        ops.lines().any(|l| l == "stop") && ops.lines().any(|l| l == "deprovision"),
+        "shutdown should tear down the idle session: {ops:?}"
     );
-
-    env.shutdown().await;
     let _ = std::fs::remove_file(&ops_log);
 }

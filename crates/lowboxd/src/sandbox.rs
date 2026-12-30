@@ -397,6 +397,22 @@ pub async fn create_sandbox(
     let container_sid = util::sid_to_string(sid_buf.as_psid())
         .map_err(|e| (err::INTERNAL_ERROR, e))?;
 
+    // An inner broker keeps its session user across sandboxes. A home kept by
+    // a previous sandbox with this name is restored before the layout check.
+    if broker.inner.load(Ordering::SeqCst) {
+        let pointer = broker.kept_homes_dir.join(format!("{appcontainer_name}.ptr"));
+        if let Ok(id) = std::fs::read_to_string(&pointer) {
+            let src = broker.kept_homes_dir.join(id.trim()).join("AC");
+            if src.is_dir() {
+                if std::fs::rename(&src, &home).is_err() {
+                    let _ = copy_dir_recursive(&src, std::path::Path::new(&home));
+                    let _ = std::fs::remove_dir_all(&src);
+                }
+            }
+            let _ = std::fs::remove_file(&pointer);
+        }
+    }
+
     // Ensure the AC home layout exists.
     for sub in ["", "tmp", "Temp", "appdata", "localappdata", "cargo", "npm", "chromium"] {
         let p = if sub.is_empty() {
@@ -2271,7 +2287,15 @@ pub async fn destroy_sandbox(
     let mut keep_err: Option<String> = None;
     if keep_home {
         match export_home(&sandbox.home, &broker.kept_homes_dir, sandbox_id) {
-            Ok(path) => kept = Some(path),
+            Ok(path) => {
+                if broker.inner.load(Ordering::SeqCst) {
+                    let pointer = broker
+                        .kept_homes_dir
+                        .join(format!("{}.ptr", sandbox.appcontainer_name));
+                    let _ = std::fs::write(pointer, sandbox_id);
+                }
+                kept = Some(path);
+            }
             Err(e) => {
                 tracing::warn!(sandbox = %sandbox_id, error = %e, "keep_home export failed");
                 keep_err = Some(e);

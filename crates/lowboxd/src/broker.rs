@@ -66,6 +66,14 @@ fn default_lowboxd_exe() -> PathBuf {
     exe
 }
 
+/// A provisioned session host kept alive after its sandbox was destroyed, so
+/// the next sandbox on the same workspace can reuse its Windows user.
+pub struct IdleHost {
+    pub host: crate::hosts::ProvisionedHost,
+    pub journal_id: String,
+    pub workspace: String,
+}
+
 pub struct Broker {
     pub data_dir: PathBuf,
     pub hook_dll: PathBuf,
@@ -83,6 +91,7 @@ pub struct Broker {
     pub proxy_port: AtomicU16,
     pub proxy_task: Mutex<Option<tokio::task::AbortHandle>>,
     pub hosts: Mutex<HashMap<String, Arc<RemoteSession>>>,
+    pub idle_hosts: Mutex<Vec<IdleHost>>,
     pub remote_execs: Mutex<HashMap<String, RemoteExecRef>>,
     pub remote_grants: Mutex<HashMap<String, RemoteGrantRef>>,
     pub remote_approvals: Mutex<HashMap<String, RemotePendingApproval>>,
@@ -137,6 +146,7 @@ impl Broker {
             proxy_port: AtomicU16::new(0),
             proxy_task: Mutex::new(None),
             hosts: Mutex::new(HashMap::new()),
+            idle_hosts: Mutex::new(Vec::new()),
             remote_execs: Mutex::new(HashMap::new()),
             remote_grants: Mutex::new(HashMap::new()),
             remote_approvals: Mutex::new(HashMap::new()),
@@ -342,6 +352,27 @@ impl Broker {
                         .unwrap_or_default();
                 self.send_to_client(client_id, line);
             }
+        }
+    }
+
+    /// Take the idle MXC session for `workspace`, if one is waiting.
+    pub fn take_idle_host(&self, workspace: &str) -> Option<IdleHost> {
+        let key = crate::paths::match_key(workspace);
+        let mut idle = self.idle_hosts.lock().unwrap();
+        let pos = idle
+            .iter()
+            .position(|h| crate::paths::match_key(&h.workspace) == key)?;
+        Some(idle.remove(pos))
+    }
+
+    /// Keep a host for reuse. Returns the oldest host when the pool is full.
+    pub fn park_idle_host(&self, host: IdleHost) -> Option<IdleHost> {
+        let mut idle = self.idle_hosts.lock().unwrap();
+        idle.push(host);
+        if idle.len() > 2 {
+            Some(idle.remove(0))
+        } else {
+            None
         }
     }
 
@@ -1106,6 +1137,16 @@ impl Broker {
             if let Err(e) = crate::sandbox::destroy_sandbox(self, &id, false).await {
                 tracing::warn!(sandbox = %id, error = ?e, "shutdown destroy failed");
             }
+        }
+        // Active MXC sandboxes park their host above; shut down all idle hosts
+        // now that no sandbox will reuse them.
+        let idle: Vec<IdleHost> = {
+            let mut guard = self.idle_hosts.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for host in idle {
+            let _ = self.acl.remove_sandbox(&host.journal_id);
+            host.host.shutdown().await;
         }
         if let Some(abort) = self.proxy_task.lock().unwrap().take() {
             abort.abort();

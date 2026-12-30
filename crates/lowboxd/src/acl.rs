@@ -67,10 +67,44 @@ impl AclManager {
         inherit: bool,
         grant_id: Option<&str>,
     ) -> Result<i64, String> {
+        self.apply_ace_kind("ace", sandbox_id, path, sid, mask, deny, inherit, grant_id)
+    }
+
+    /// Like `apply_ace`, but the ACE belongs to the session host and is kept
+    /// while the host is idle between sandboxes. Removed when the host shuts
+    /// down. Does nothing when the ACE is already present.
+    pub fn apply_ace_standing(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        sid: &str,
+        mask: u32,
+        deny: bool,
+        inherit: bool,
+    ) -> Result<(), String> {
+        if !deny && already_allows(path, &[sid], mask, inherit) {
+            return Ok(());
+        }
+        self.apply_ace_kind("ace_standing", sandbox_id, path, sid, mask, deny, inherit, None)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_ace_kind(
+        &self,
+        kind: &str,
+        sandbox_id: &str,
+        path: &str,
+        sid: &str,
+        mask: u32,
+        deny: bool,
+        inherit: bool,
+        grant_id: Option<&str>,
+    ) -> Result<i64, String> {
         let path = paths_norm(path)?;
         let id = self.journal.insert_intent(&NewIntent {
             sandbox_id: sandbox_id.to_string(),
-            kind: "ace".into(),
+            kind: kind.into(),
             path: path.clone(),
             sid: sid.to_string(),
             mask,
@@ -131,7 +165,7 @@ impl AclManager {
             return self.journal.delete_intent(intent.id);
         }
         let res = match intent.kind.as_str() {
-            "ace" => {
+            "ace" | "ace_standing" => {
                 let deny = intent.ace_type == "deny";
                 modify_dacl(
                     &intent.path,
@@ -140,7 +174,7 @@ impl AclManager {
                     intent.inherit,
                 )
             }
-            "label" => {
+            "label" | "label_standing" => {
                 if intent.prev_label == -1 || intent.prev_label == -2 {
                     remove_label(&intent.path)
                 } else {
@@ -170,6 +204,27 @@ impl AclManager {
     /// Walk a sandbox's journal in reverse and remove everything it added.
     pub fn remove_sandbox(&self, sandbox_id: &str) -> Result<(), String> {
         let mut intents = self.journal.intents_for_sandbox(sandbox_id)?;
+        intents.reverse();
+        let mut first_err = None;
+        for i in &intents {
+            if let Err(e) = self.remove_intent(i) {
+                tracing::warn!(sandbox = %sandbox_id, intent = i.id, error = %e, "failed to remove journal intent");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Remove a sandbox's own intents but keep standing host ACEs for a
+    /// session that will host another sandbox.
+    pub fn remove_sandbox_except_standing(&self, sandbox_id: &str) -> Result<(), String> {
+        let mut intents = self.journal.intents_for_sandbox(sandbox_id)?;
+        intents.retain(|i| !i.kind.ends_with("_standing"));
         intents.reverse();
         let mut first_err = None;
         for i in &intents {

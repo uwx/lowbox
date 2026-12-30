@@ -124,7 +124,7 @@ impl RemoteSession {
             .await;
         match inner_destroy {
             Ok(v) => {
-                if keep_home {
+                if keep_home && self.host_kind != HostKind::MxcSession {
                     if let Some(inner_kept) = v.get("kept_home").and_then(|x| x.as_str()) {
                         let mapped = {
                             let guard = self.host.lock().unwrap();
@@ -156,14 +156,37 @@ impl RemoteSession {
             }
         }
 
-        let host = self.host.lock().unwrap().take();
-        if let Some(h) = host {
-            h.shutdown().await;
-        } else {
-            self.client.close();
-        }
         if let Some(t) = self.event_task.lock().unwrap().take() {
             t.abort();
+        }
+        let host = self.host.lock().unwrap().take();
+        let acl_res: Result<(), String>;
+        if let Some(h) = host {
+            if self.host_kind == HostKind::MxcSession {
+                // Keep the session user and its standing root ACEs for the next
+                // sandbox; drop only this sandbox's own grants.
+                acl_res = broker.acl.remove_sandbox_except_standing(&self.journal_id);
+                if let Some(evicted) = broker.park_idle_host(crate::broker::IdleHost {
+                    host: h,
+                    journal_id: self.journal_id.clone(),
+                    workspace: self.outer_workspace.clone(),
+                }) {
+                    let b = broker.clone();
+                    tokio::spawn(async move {
+                        let _ = b.acl.remove_sandbox(&evicted.journal_id);
+                        evicted.host.shutdown().await;
+                    });
+                }
+            } else {
+                h.shutdown().await;
+                acl_res = broker.acl.remove_sandbox(&self.journal_id);
+            }
+        } else {
+            self.client.close();
+            acl_res = broker.acl.remove_sandbox(&self.journal_id);
+        }
+        if let Err(e) = &acl_res {
+            tracing::warn!(sandbox = %self.outer_sandbox_id, error = %e, "session-host ACL cleanup incomplete");
         }
 
         broker.hosts.lock().unwrap().remove(&self.outer_sandbox_id);
@@ -187,11 +210,6 @@ impl RemoteSession {
             if slot.as_deref() == Some(self.journal_id.as_str()) {
                 *slot = None;
             }
-        }
-
-        let acl_res = broker.acl.remove_sandbox(&self.journal_id);
-        if let Err(e) = &acl_res {
-            tracing::warn!(sandbox = %self.outer_sandbox_id, error = %e, "session-host ACL cleanup incomplete");
         }
 
         broker.audit(
@@ -338,7 +356,7 @@ fn grant_standing_roots(
     for folder in policy.folders_above_granted() {
         let mask = crate::acl::MASK_ATTRIBUTES;
         if !crate::acl::already_allows(&folder, &["S-1-5-11", "S-1-5-32-545"], mask, false) {
-            if let Err(e) = broker.acl.apply_ace(journal_id, &folder, user, mask, false, false, None) {
+            if let Err(e) = broker.acl.apply_ace_standing(journal_id, &folder, user, mask, false, false) {
                 tracing::warn!(path = %folder, error = %e, "session folder grant failed");
             }
         }
@@ -360,7 +378,7 @@ fn grant_standing_roots(
                 if redundant {
                     continue;
                 }
-                if let Err(e) = broker.acl.apply_ace(journal_id, &root, sid, mask, false, inherit, None) {
+                if let Err(e) = broker.acl.apply_ace_standing(journal_id, &root, sid, mask, false, inherit) {
                     // Expected under %ProgramFiles%, which every package can already read.
                     tracing::warn!(path = %root, error = %e, "session root grant failed");
                 }
@@ -384,21 +402,35 @@ async fn create_remote_inner(
 ) -> Result<SandboxCreateResult, (i32, String)> {
     let lowboxd_exe = broker.lowboxd_exe.clone();
     let hook_dll = broker.hook_dll.clone();
-    let host = match hosts::provision_host(
-        broker,
-        &journal_id,
-        kind,
-        &outer_workspace,
-        &profile,
-        &lowboxd_exe,
-        &hook_dll,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = broker.acl.remove_sandbox(&journal_id);
-            return Err(e);
+    // A destroyed MXC sandbox leaves its session and Windows user alive for the
+    // next sandbox on the same workspace, so files that user created stay
+    // accessible and the next sandbox does not pay for provisioning.
+    let reused = if kind == HostKind::MxcSession {
+        broker.take_idle_host(&outer_workspace)
+    } else {
+        None
+    };
+    let (host, journal_id) = match reused {
+        Some(idle) => (idle.host, idle.journal_id),
+        None => {
+            let host = match hosts::provision_host(
+                broker,
+                &journal_id,
+                kind,
+                &outer_workspace,
+                &profile,
+                &lowboxd_exe,
+                &hook_dll,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = broker.acl.remove_sandbox(&journal_id);
+                    return Err(e);
+                }
+            };
+            (host, journal_id)
         }
     };
     let inner_workspace = host.inner_workspace.clone();

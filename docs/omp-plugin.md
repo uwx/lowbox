@@ -161,6 +161,11 @@ Set a value with `omp plugin config set omp-lowbox <key> <value>`, or in
 not found for `windows-sandbox` and `windows-container`, so give those hosts
 guest paths.
 
+On MXC sessions the broker keeps a destroyed sandbox's session and temporary
+user for the next sandbox on the same workspace, so files created by that user
+stay accessible and the next sandbox starts quickly. With `keepHome`, the home
+contents are restored too. Restarting the broker provisions a fresh user.
+
 On the `local` host, `PATH` holds only Windows and the preset tools, so call other
 programs by full path. Registry keys without a rule are denied without asking.
 Commands may ask to list the folders above your project. Denying is safe, and

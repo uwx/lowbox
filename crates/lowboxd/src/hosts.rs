@@ -552,8 +552,7 @@ fn apply_session_ace(
     let is_dir = crate::paths::is_directory(&norm);
     broker
         .acl
-        .apply_ace(outer_id, &norm, sid, mask, false, is_dir, None)
-        .map(|_| ())
+        .apply_ace_standing(outer_id, &norm, sid, mask, false, is_dir)
 }
 
 async fn provision_mxc(
