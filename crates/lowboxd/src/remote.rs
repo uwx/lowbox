@@ -58,6 +58,14 @@ pub struct RemoteSession {
 }
 
 impl RemoteSession {
+    pub fn session_user(&self) -> Option<String> {
+        self.host
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.session_user.clone())
+    }
+
     pub fn outer_id(&self, inner: &str) -> String {
         format!("{}{}", self.prefix, inner)
     }
@@ -163,11 +171,13 @@ impl RemoteSession {
         let acl_res: Result<(), String>;
         if let Some(h) = host {
             if self.host_kind == HostKind::MxcSession {
-                // Keep the session user and its standing root ACEs for the next
-                // sandbox; drop only this sandbox's own grants.
+                // Sign out the session and keep the account and its standing
+                // root ACEs for the next sandbox; drop only this sandbox's own
+                // grants.
                 acl_res = broker.acl.remove_sandbox_except_standing(&self.journal_id);
+                let stopped = h.stop_for_reuse().await;
                 if let Some(evicted) = broker.park_idle_host(crate::broker::IdleHost {
-                    host: h,
+                    host: stopped,
                     journal_id: self.journal_id.clone(),
                     workspace: self.outer_workspace.clone(),
                 }) {
@@ -411,7 +421,16 @@ async fn create_remote_inner(
         None
     };
     let (host, journal_id) = match reused {
-        Some(idle) => (idle.host, idle.journal_id),
+        Some(idle) => {
+            let journal_id = idle.journal_id;
+            match hosts::resume_mxc_host(broker, idle.host, &lowboxd_exe, &hook_dll).await {
+                Ok(h) => (h, journal_id),
+                Err(e) => {
+                    let _ = broker.acl.remove_sandbox(&journal_id);
+                    return Err(e);
+                }
+            }
+        }
         None => {
             let host = match hosts::provision_host(
                 broker,

@@ -596,6 +596,16 @@ async fn dispatch(
                 .map_err(|e| (err::INVALID_PARAMS, format!("grant.revoke: {e}")))?;
             broker.rpc_grant_revoke(client_id, p).await
         }
+        M_USERS_LIST => {
+            let r = broker.rpc_users_list()?;
+            serde_json::to_value(r).map_err(|e| (err::INTERNAL_ERROR, e.to_string()))
+        }
+        M_USERS_PRUNE => {
+            let p: UsersPruneParams = serde_json::from_value(params)
+                .map_err(|e| (err::INVALID_PARAMS, format!("users.prune: {e}")))?;
+            let r = broker.rpc_users_prune(p).await?;
+            serde_json::to_value(r).map_err(|e| (err::INTERNAL_ERROR, e.to_string()))
+        }
         M_APPROVAL_LIST => {
             let p: ApprovalListParams = serde_json::from_value(params)
                 .map_err(|e| (err::INVALID_PARAMS, format!("approval.list: {e}")))?;

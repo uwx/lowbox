@@ -33,6 +33,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ProfileCmd,
     },
+    /// List and remove unused temporary MXC users
+    Users {
+        #[command(subcommand)]
+        cmd: UsersCmd,
+    },
     /// Act as an approving client (harness-style)
     Approve(ApproveArgs),
     /// Print broker version and features
@@ -122,6 +127,18 @@ enum ProfileCmd {
     Check { path: PathBuf },
 }
 
+#[derive(Subcommand, Debug)]
+enum UsersCmd {
+    /// List temporary MXC agent accounts
+    List,
+    /// Sign out and remove unused temporary MXC accounts
+    Prune {
+        /// Only report what would be removed
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 #[derive(Parser, Debug)]
 struct ApproveArgs {
     /// Decide every request with this decision instead of prompting
@@ -148,6 +165,7 @@ async fn run() -> Result<i32, String> {
         Cmd::Sandbox { cmd } => sandbox_cmd(cmd).await,
         Cmd::Grants { cmd } => grants_cmd(cmd).await,
         Cmd::Profile { cmd } => profile_cmd(cmd),
+        Cmd::Users { cmd } => users_cmd(cmd).await,
         Cmd::Approve(args) => approve_cmd(args).await,
         Cmd::Ping => {
             let mut c = Client::connect_default().await.map_err(|e| e.to_string())?;
@@ -555,6 +573,121 @@ async fn grants_cmd(cmd: GrantsCmd) -> Result<i32, String> {
         }
     }
     Ok(0)
+}
+
+async fn users_cmd(cmd: UsersCmd) -> Result<i32, String> {
+    let data_dir = lowboxd::util::data_dir();
+    let host_cfg = lowboxd::hosts::HostConfig::from_env();
+    let timeout = std::time::Duration::from_millis(host_cfg.op_timeout_ms);
+    let exe = host_cfg.mxc_exec.clone();
+    let mut client = match Client::connect_default().await {
+        Ok(mut c) => {
+            c.hello("lowbox-cli", lowbox_proto::PROTOCOL_VERSION, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            Some(c)
+        }
+        Err(_) => None,
+    };
+    let broker_connected = client.is_some();
+    match cmd {
+        UsersCmd::List => {
+            let users: Vec<EphemeralUserInfo> = if let Some(c) = client.as_mut() {
+                match c.request::<UsersListResult>(M_USERS_LIST, serde_json::json!({})).await {
+                    Ok(r) => r.users,
+                    Err(lowbox_client::ClientError::Rpc(e))
+                        if e.code == lowbox_proto::rpc::err::METHOD_NOT_FOUND =>
+                    {
+                        let live = std::collections::BTreeSet::new();
+                        lowboxd::users::list_ephemeral_users(
+                            &data_dir,
+                            if broker_connected { Some(&live) } else { None },
+                        )
+                        .map_err(|e| e.to_string())?
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                lowboxd::users::list_ephemeral_users(&data_dir, None)
+                    .map_err(|e| e.to_string())?
+            };
+            if users.is_empty() {
+                println!("(no temporary MXC users)");
+            } else {
+                for u in users {
+                    let status = if u.in_use {
+                        format!(
+                            "in use ({})",
+                            u.reason.as_deref().unwrap_or("busy")
+                        )
+                    } else {
+                        "unused".to_string()
+                    };
+                    println!(
+                        "{}  sid={}  disabled={}  {}  {}",
+                        u.name, u.sid, u.disabled, status, u.profile
+                    );
+                }
+            }
+            Ok(0)
+        }
+        UsersCmd::Prune { dry_run } => {
+            let report: UsersPruneResult = if let Some(c) = client.as_mut() {
+                match c
+                    .request::<UsersPruneResult>(
+                        M_USERS_PRUNE,
+                        UsersPruneParams { dry_run },
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(lowbox_client::ClientError::Rpc(e))
+                        if e.code == lowbox_proto::rpc::err::METHOD_NOT_FOUND =>
+                    {
+                        return Err(
+                            "the running lowboxd is too old for users.prune; restart lowboxd and retry"
+                                .into(),
+                        );
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                lowboxd::users::prune_unused_users(
+                    exe.as_deref(),
+                    &data_dir,
+                    None,
+                    dry_run,
+                    timeout,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            if report.outcomes.is_empty() {
+                println!("(no temporary MXC users)");
+            }
+            for o in &report.outcomes {
+                match o.action.as_str() {
+                    "removed" => println!("removed {} ({})", o.name, o.sid),
+                    "would_remove" => println!("would remove {} ({})", o.name, o.sid),
+                    "skipped" => println!(
+                        "skipped {} ({})",
+                        o.name,
+                        o.detail.as_deref().unwrap_or("in use")
+                    ),
+                    _ => println!(
+                        "error {}: {}",
+                        o.name,
+                        o.detail.as_deref().unwrap_or("unknown error")
+                    ),
+                }
+            }
+            println!(
+                "{} removed, {} skipped, {} errors",
+                report.removed, report.skipped, report.errors
+            );
+            Ok(if report.errors > 0 { 1 } else { 0 })
+        }
+    }
 }
 
 fn profile_cmd(cmd: ProfileCmd) -> Result<i32, String> {

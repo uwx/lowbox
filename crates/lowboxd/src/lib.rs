@@ -16,5 +16,6 @@ pub mod relay;
 pub mod remote;
 pub mod sandbox;
 pub mod server;
+pub mod users;
 pub mod util;
 pub mod wfp;

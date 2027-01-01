@@ -155,11 +155,48 @@ pub struct ProvisionedHost {
     pub guest_relay_dir: Option<String>,
     pub relay_host_dir: Option<PathBuf>,
     pub session_sid: Option<String>,
+    pub session_user: Option<String>,
+    pub data_dir: PathBuf,
     pub child: Option<Child>,
     pub mxc_exec: Option<PathBuf>,
     pub wsb_exe: Option<PathBuf>,
     pub docker_exe: Option<PathBuf>,
     op_timeout: Duration,
+}
+
+/// A stopped MXC session kept for reuse: the agent account exists, but it is
+/// signed out (no utility session and no inner broker process).
+pub struct StoppedHost {
+    pub host_id: String,
+    pub config_dir: PathBuf,
+    pub inner_workspace: String,
+    pub inner_data_guest: String,
+    pub inner_data_host: PathBuf,
+    pub session_sid: Option<String>,
+    pub session_user: Option<String>,
+    pub data_dir: PathBuf,
+    pub mxc_exec: Option<PathBuf>,
+    op_timeout: Duration,
+}
+
+impl StoppedHost {
+    /// Sign out and deprovision the stopped session's account.
+    pub async fn shutdown(self) {
+        if let Some(exe) = &self.mxc_exec {
+            if let Some(user) = &self.session_user {
+                crate::users::sign_out_user(user);
+            }
+            deprovision_mxc_host(
+                exe,
+                &self.host_id,
+                &self.config_dir,
+                self.session_user.as_deref(),
+                &self.data_dir,
+                self.op_timeout,
+            )
+            .await;
+        }
+    }
 }
 
 async fn kill_child_tree(child: &mut Child) {
@@ -206,6 +243,48 @@ impl ProvisionedHost {
         }
     }
 
+    /// Sign out the MXC session and stop its inner broker, keeping the account
+    /// and session id for the next sandbox on the same workspace.
+    pub async fn stop_for_reuse(mut self) -> StoppedHost {
+        self.client.close();
+        if let Some(mut child) = self.child.take() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                kill_child_tree(&mut child).await;
+            }
+        }
+        if let Some(exe) = &self.mxc_exec {
+            if let Err(e) = mxc_operation(
+                exe,
+                "stop",
+                Some(&self.host_id),
+                &self.config_dir,
+                "stop.json",
+                serde_json::json!({"version": "0.9.0-alpha"}),
+                self.op_timeout,
+            )
+            .await
+            {
+                tracing::warn!(host = %self.host_id, error = %e, "mxc stop failed; signing out");
+                if let Some(user) = &self.session_user {
+                    crate::users::sign_out_user(user);
+                }
+            }
+        }
+        StoppedHost {
+            host_id: self.host_id,
+            config_dir: self.config_dir,
+            inner_workspace: self.inner_workspace,
+            inner_data_guest: self.inner_data_guest,
+            inner_data_host: self.inner_data_host,
+            session_sid: self.session_sid,
+            session_user: self.session_user,
+            data_dir: self.data_dir,
+            mxc_exec: self.mxc_exec,
+            op_timeout: self.op_timeout,
+        }
+    }
+
     /// Stop and deprovision the host environment. Consumes the provisioned
     /// handle; the caller should already have destroyed the inner sandbox.
     pub async fn shutdown(mut self) {
@@ -222,7 +301,7 @@ impl ProvisionedHost {
                 }
                 if let Some(exe) = &self.mxc_exec {
                     let cfg_dir = &self.config_dir;
-                    let _ = mxc_operation(
+                    if let Err(e) = mxc_operation(
                         exe,
                         "stop",
                         Some(&self.host_id),
@@ -231,14 +310,19 @@ impl ProvisionedHost {
                         serde_json::json!({"version": "0.9.0-alpha"}),
                         self.op_timeout,
                     )
-                    .await;
-                    let _ = mxc_operation(
+                    .await
+                    {
+                        tracing::warn!(host = %self.host_id, error = %e, "mxc stop failed");
+                    }
+                    if let Some(user) = &self.session_user {
+                        crate::users::sign_out_user(user);
+                    }
+                    deprovision_mxc_host(
                         exe,
-                        "deprovision",
-                        Some(&self.host_id),
+                        &self.host_id,
                         cfg_dir,
-                        "deprovision.json",
-                        serde_json::json!({"version": "0.9.0-alpha"}),
+                        self.session_user.as_deref(),
+                        &self.data_dir,
                         self.op_timeout,
                     )
                     .await;
@@ -519,6 +603,71 @@ async fn mxc_operation(
     parse_envelope(&stdout, &stderr, ok, &format!("mxc {operation}"))
 }
 
+/// Deprovision a stale MXC agent account by its deterministic sandbox id.
+pub async fn deprovision_stale_user(
+    exe: &Path,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let id = crate::users::iso_sandbox_id(name);
+    let cfg_dir = std::env::temp_dir().join(format!(
+        "lowbox-user-prune-{}-{:08x}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&cfg_dir)
+        .map_err(|e| format!("create {}: {e}", cfg_dir.display()))?;
+    let res = mxc_operation(
+        exe,
+        "deprovision",
+        Some(&id),
+        &cfg_dir,
+        "deprovision.json",
+        serde_json::json!({"version": "0.9.0-alpha"}),
+        timeout,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    res.map(|_| ())
+}
+
+async fn deprovision_mxc_host(
+    exe: &Path,
+    host_id: &str,
+    config_dir: &Path,
+    session_user: Option<&str>,
+    data_dir: &Path,
+    timeout: Duration,
+) {
+    let result = mxc_operation(
+        exe,
+        "deprovision",
+        Some(host_id),
+        config_dir,
+        "deprovision.json",
+        serde_json::json!({"version": "0.9.0-alpha"}),
+        timeout,
+    )
+    .await;
+    if let Some(user) = session_user {
+        if result.is_err() || crate::users::user_exists(user) {
+            if let Err(e) = deprovision_stale_user(exe, user, timeout).await {
+                tracing::warn!(user = %user, error = %e, "mxc deprovision failed");
+            }
+        }
+        if crate::users::user_exists(user) {
+            tracing::warn!(
+                user = %user,
+                "temporary MXC user still exists; run `lowbox users prune`"
+            );
+        } else {
+            crate::users::forget_created_user(data_dir, user);
+        }
+    } else if let Err(e) = result {
+        tracing::warn!(host = %host_id, error = %e, "mxc deprovision failed");
+    }
+}
+
 async fn mxc_cleanup(
     exe: &Path,
     container_id: &str,
@@ -610,6 +759,11 @@ async fn provision_mxc(
         .and_then(|m| m.get("agentUserSid"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let agent_user = metadata
+        .as_ref()
+        .and_then(|m| m.get("agentUserName"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let ephemeral = metadata
         .as_ref()
         .and_then(|m| m.get("ephemeralWorkspacePath"))
@@ -680,6 +834,65 @@ async fn provision_mxc(
         return Err((err::INTERNAL_ERROR, format!("host mxc-session start: {e}")));
     }
 
+    let (client, child) = match spawn_mxc_inner(
+        &exe,
+        &sandbox_id,
+        config_dir,
+        &inner_data_guest,
+        lowboxd_exe,
+        hook_dll,
+        boot_timeout,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            broker.acl.remove_sandbox(outer_id).ok();
+            mxc_cleanup(&exe, &sandbox_id, config_dir, op_timeout).await;
+            return Err((
+                err::INTERNAL_ERROR,
+                format!("host mxc-session inner broker: {e}"),
+            ));
+        }
+    };
+    if let Some(name) = &agent_user {
+        crate::users::record_created_user(
+            &broker.data_dir,
+            name,
+            agent_sid.as_deref().unwrap_or(""),
+        );
+    }
+    Ok(ProvisionedHost {
+        kind: HostKind::MxcSession,
+        client,
+        host_id: sandbox_id,
+        config_dir: config_dir.to_path_buf(),
+        inner_workspace: workspace.to_string(),
+        inner_data_guest,
+        inner_data_host,
+        guest_relay_dir: None,
+        relay_host_dir: None,
+        session_sid: agent_sid.clone(),
+        session_user: agent_user.clone(),
+        data_dir: broker.data_dir.clone(),
+        child: Some(child),
+        mxc_exec: Some(exe),
+        wsb_exe: None,
+        docker_exe: None,
+        op_timeout,
+    })
+}
+
+/// Start a fresh inner broker inside an MXC session.
+async fn spawn_mxc_inner(
+    exe: &Path,
+    host_id: &str,
+    config_dir: &Path,
+    inner_data_guest: &str,
+    lowboxd_exe: &Path,
+    hook_dll: &Path,
+    boot_timeout: Duration,
+) -> Result<(RelayClient, Child), String> {
     // Runs as a `cmd /c` line. cmd drops the outermost pair of quotes and keeps
     // the ones inside; arguments after `--` would arrive without usable quotes.
     let command_line = format!(
@@ -692,32 +905,22 @@ async fn provision_mxc(
         "process": { "timeout": 0, "commandLine": command_line }
     });
     let exec_cfg_path = config_dir.join("exec.json");
-    if let Err(e) = std::fs::write(
+    std::fs::write(
         &exec_cfg_path,
         serde_json::to_vec_pretty(&exec_cfg).unwrap_or_default(),
-    ) {
-        broker.acl.remove_sandbox(outer_id).ok();
-        mxc_cleanup(&exe, &sandbox_id, config_dir, op_timeout).await;
-        return Err((err::INTERNAL_ERROR, format!("write exec config: {e}")));
-    }
-    let mut cmd = Command::new(&exe);
+    )
+    .map_err(|e| format!("write exec config: {e}"))?;
+    let mut cmd = Command::new(exe);
     cmd.arg("--operation")
         .arg("exec")
         .arg("--container-id")
-        .arg(&sandbox_id)
+        .arg(host_id)
         .arg("--config")
         .arg(&exec_cfg_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            broker.acl.remove_sandbox(outer_id).ok();
-            mxc_cleanup(&exe, &sandbox_id, config_dir, op_timeout).await;
-            return Err((err::INTERNAL_ERROR, format!("spawn mxc exec: {e}")));
-        }
-    };
+    let mut child = cmd.spawn().map_err(|e| format!("spawn mxc exec: {e}"))?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     if let Some(stderr) = child.stderr.take() {
@@ -730,36 +933,99 @@ async fn provision_mxc(
     }
     let client = RelayClient::from_stdio(stdout, stdin);
     match wait_inner_hello(&client, &mut child, boot_timeout, "mxc-session").await {
-        Ok(()) => {
-            Ok(ProvisionedHost {
-                kind: HostKind::MxcSession,
-                client,
-                host_id: sandbox_id,
-                config_dir: config_dir.to_path_buf(),
-                inner_workspace: workspace.to_string(),
-                inner_data_guest,
-                inner_data_host,
-                guest_relay_dir: None,
-                relay_host_dir: None,
-                session_sid: agent_sid.clone(),
-                child: Some(child),
-                mxc_exec: Some(exe),
-                wsb_exe: None,
-                docker_exe: None,
-                op_timeout,
-            })
-        }
+        Ok(()) => Ok((client, child)),
         Err(e) => {
             client.close();
             kill_child_tree(&mut child).await;
-            broker.acl.remove_sandbox(outer_id).ok();
-            mxc_cleanup(&exe, &sandbox_id, config_dir, op_timeout).await;
-            Err((
-                err::INTERNAL_ERROR,
-                format!("host mxc-session inner broker: {e}"),
-            ))
+            Err(format!("inner broker: {e}"))
         }
     }
+}
+
+/// Start a stopped MXC session again and launch a fresh inner broker in it.
+pub async fn resume_mxc_host(
+    broker: &Arc<Broker>,
+    stopped: StoppedHost,
+    lowboxd_exe: &Path,
+    hook_dll: &Path,
+) -> Result<ProvisionedHost, (i32, String)> {
+    let Some(exe) = stopped.mxc_exec.clone() else {
+        return Err((
+            err::UNSUPPORTED,
+            "host mxc-session requires the MXC executor (wxc-exec.exe)".into(),
+        ));
+    };
+    let op_timeout = stopped.op_timeout;
+    let boot_timeout = Duration::from_millis(broker.host_config.boot_timeout_ms);
+    if let Err(e) = mxc_operation(
+        &exe,
+        "start",
+        Some(&stopped.host_id),
+        &stopped.config_dir,
+        "start.json",
+        serde_json::json!({"version": "0.9.0-alpha"}),
+        op_timeout,
+    )
+    .await
+    {
+        deprovision_mxc_host(
+            &exe,
+            &stopped.host_id,
+            &stopped.config_dir,
+            stopped.session_user.as_deref(),
+            &stopped.data_dir,
+            op_timeout,
+        )
+        .await;
+        return Err((err::INTERNAL_ERROR, format!("host mxc-session start: {e}")));
+    }
+    let (client, child) = match spawn_mxc_inner(
+        &exe,
+        &stopped.host_id,
+        &stopped.config_dir,
+        &stopped.inner_data_guest,
+        lowboxd_exe,
+        hook_dll,
+        boot_timeout,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            deprovision_mxc_host(
+                &exe,
+                &stopped.host_id,
+                &stopped.config_dir,
+                stopped.session_user.as_deref(),
+                &stopped.data_dir,
+                op_timeout,
+            )
+            .await;
+            return Err((
+                err::INTERNAL_ERROR,
+                format!("host mxc-session inner broker: {e}"),
+            ));
+        }
+    };
+    Ok(ProvisionedHost {
+        kind: HostKind::MxcSession,
+        client,
+        host_id: stopped.host_id,
+        config_dir: stopped.config_dir,
+        inner_workspace: stopped.inner_workspace,
+        inner_data_guest: stopped.inner_data_guest,
+        inner_data_host: stopped.inner_data_host,
+        guest_relay_dir: None,
+        relay_host_dir: None,
+        session_sid: stopped.session_sid,
+        session_user: stopped.session_user,
+        data_dir: stopped.data_dir,
+        child: Some(child),
+        mxc_exec: Some(exe),
+        wsb_exe: None,
+        docker_exe: None,
+        op_timeout,
+    })
 }
 
 async fn wait_inner_hello(
@@ -1018,6 +1284,8 @@ async fn provision_container(
             guest_relay_dir: Some(r"C:\LowboxRelay".to_string()),
             relay_host_dir: Some(relay_host_dir),
             session_sid: None,
+            session_user: None,
+            data_dir: broker.data_dir.clone(),
             child: Some(child),
             mxc_exec: None,
             wsb_exe: None,
@@ -1382,6 +1650,8 @@ async fn provision_wsb(
             guest_relay_dir: Some(guest_relay_actual),
             relay_host_dir: Some(relay_host_dir),
             session_sid: None,
+            session_user: None,
+            data_dir: broker.data_dir.clone(),
             child: Some(child),
             mxc_exec: None,
             wsb_exe: Some(wsb_exe),

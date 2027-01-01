@@ -12,6 +12,9 @@ lowbox grants list sb_7f3a
 lowbox grants add sb_7f3a --kind file --target C:\work\proj --access write --scope always
 lowbox grants revoke gr_1234
 lowbox profile check .\dev.toml
+lowbox users list                        # temporary MXC accounts
+lowbox users prune --dry-run             # show what would be signed out/removed
+lowbox users prune                       # sign out and remove unused ones
 lowbox approve --decision allow_once     # harness-style approver client
 lowbox ping
 ```

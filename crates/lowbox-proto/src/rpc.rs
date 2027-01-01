@@ -19,6 +19,8 @@ pub const M_EXEC_WAIT: &str = "exec.wait";
 pub const M_GRANT_LIST: &str = "grant.list";
 pub const M_GRANT_ADD: &str = "grant.add";
 pub const M_GRANT_REVOKE: &str = "grant.revoke";
+pub const M_USERS_LIST: &str = "users.list";
+pub const M_USERS_PRUNE: &str = "users.prune";
 pub const M_APPROVAL_LIST: &str = "approval.list";
 pub const M_APPROVAL_RESPOND: &str = "approval.respond";
 pub const M_DESKTOP_SCREENSHOT: &str = "desktop.screenshot";
@@ -150,6 +152,47 @@ pub struct SandboxCreateParams {
     pub name: Option<String>,
     #[serde(default)]
     pub host: Option<String>,
+}
+
+/// A temporary MXC agent account, as seen by `lowbox users list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralUserInfo {
+    pub name: String,
+    pub sid: String,
+    pub disabled: bool,
+    /// This account is recorded in the broker's `created-users.json`.
+    pub recorded: bool,
+    pub profile: String,
+    pub in_use: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsersListResult {
+    pub users: Vec<EphemeralUserInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsersPruneParams {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPruneOutcome {
+    pub name: String,
+    pub sid: String,
+    /// `removed`, `would_remove`, `skipped` or `error`.
+    pub action: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsersPruneResult {
+    pub outcomes: Vec<UserPruneOutcome>,
+    pub removed: usize,
+    pub skipped: usize,
+    pub errors: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

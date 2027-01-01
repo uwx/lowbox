@@ -3,7 +3,7 @@
 
 use lowbox_proto::rpc::*;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,10 +66,11 @@ fn default_lowboxd_exe() -> PathBuf {
     exe
 }
 
-/// A provisioned session host kept alive after its sandbox was destroyed, so
-/// the next sandbox on the same workspace can reuse its Windows user.
+/// A stopped MXC session kept after its sandbox was destroyed, so the next
+/// sandbox on the same workspace can reuse its Windows user. The account is
+/// signed out while idle.
 pub struct IdleHost {
-    pub host: crate::hosts::ProvisionedHost,
+    pub host: crate::hosts::StoppedHost,
     pub journal_id: String,
     pub workspace: String,
 }
@@ -353,6 +354,54 @@ impl Broker {
                 self.send_to_client(client_id, line);
             }
         }
+    }
+
+    /// SIDs and names of the agent accounts used by active and idle sessions.
+    pub fn live_session_users(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let hosts: Vec<_> = self.hosts.lock().unwrap().values().cloned().collect();
+        for host in hosts {
+            if let Some(sid) = &host.session_sid {
+                out.insert(sid.clone());
+            }
+            if let Some(user) = host.session_user() {
+                out.insert(user.to_ascii_lowercase());
+            }
+        }
+        for idle in self.idle_hosts.lock().unwrap().iter() {
+            if let Some(sid) = &idle.host.session_sid {
+                out.insert(sid.clone());
+            }
+            if let Some(user) = &idle.host.session_user {
+                out.insert(user.to_ascii_lowercase());
+            }
+        }
+        out
+    }
+
+    pub fn rpc_users_list(&self) -> Result<UsersListResult, (i32, String)> {
+        let live = self.live_session_users();
+        let users = crate::users::list_ephemeral_users(&self.data_dir, Some(&live))
+            .map_err(|e| (err::INTERNAL_ERROR, e))?;
+        Ok(UsersListResult { users })
+    }
+
+    pub async fn rpc_users_prune(
+        &self,
+        params: UsersPruneParams,
+    ) -> Result<UsersPruneResult, (i32, String)> {
+        let live = self.live_session_users();
+        let exe = self.host_config.mxc_exec.clone();
+        let timeout = std::time::Duration::from_millis(self.host_config.op_timeout_ms);
+        crate::users::prune_unused_users(
+            exe.as_deref(),
+            &self.data_dir,
+            Some(&live),
+            params.dry_run,
+            timeout,
+        )
+        .await
+        .map_err(|e| (err::INTERNAL_ERROR, e))
     }
 
     /// Take the idle MXC session for `workspace`, if one is waiting.
